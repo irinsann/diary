@@ -1,0 +1,887 @@
+// Main Cloudflare Worker for 日迹 (Riji) personal diary
+import { authenticateRequest } from "./auth.js";
+import {
+  deleteEntryVector,
+  findRelatedEntries,
+  generatePeriodSummary,
+  recallMemories,
+  syncPendingEmbeddings,
+  upsertEntryVector,
+} from "./ai.js";
+import {
+  addDays,
+  detectImageFormat,
+  errorJson,
+  extractTags,
+  formatLocalDate,
+  generateId,
+  getMonthRange,
+  getOffsetMinutes,
+  getWeekRange,
+  isValidDateStr,
+  json,
+  md5Hex,
+  sanitizeFtsQuery,
+} from "./utils.js";
+
+const MAX_IMAGE_BYTES = 30 * 1024 * 1024; // 30 MiB lossless image cap
+
+async function hydrateEntries(env, rows) {
+  if (!rows || rows.length === 0) return [];
+  const ids = rows.map((r) => r.id);
+  const placeholders = ids.map(() => "?").join(",");
+
+  const [tagRes, mediaRes] = await Promise.all([
+    env.DB.prepare(
+      `SELECT entry_id, tag_name FROM entry_tags WHERE entry_id IN (${placeholders}) ORDER BY tag_name ASC`
+    )
+      .bind(...ids)
+      .all(),
+    env.DB.prepare(
+      `SELECT em.entry_id, em.sort_order, m.md5, m.r2_key, m.ext, m.mime_type, m.size, m.width, m.height, m.original_name
+       FROM entry_media em
+       JOIN media m ON m.md5 = em.media_md5
+       WHERE em.entry_id IN (${placeholders})
+       ORDER BY em.sort_order ASC`
+    )
+      .bind(...ids)
+      .all(),
+  ]);
+
+  const tagsByEntry = new Map();
+  for (const t of tagRes.results || []) {
+    if (!tagsByEntry.has(t.entry_id)) tagsByEntry.set(t.entry_id, []);
+    tagsByEntry.get(t.entry_id).push(t.tag_name);
+  }
+
+  const mediaByEntry = new Map();
+  for (const m of mediaRes.results || []) {
+    if (!mediaByEntry.has(m.entry_id)) mediaByEntry.set(m.entry_id, []);
+    mediaByEntry.get(m.entry_id).push({
+      md5: m.md5,
+      r2_key: m.r2_key,
+      url: `/api/media/${m.md5}.${m.ext}`,
+      mime_type: m.mime_type,
+      size: m.size,
+      width: m.width,
+      height: m.height,
+      original_name: m.original_name,
+    });
+  }
+
+  return rows.map((r) => ({
+    ...r,
+    pinned: Boolean(r.pinned),
+    tags: tagsByEntry.get(r.id) || [],
+    media: mediaByEntry.get(r.id) || [],
+  }));
+}
+
+async function syncEntryTags(env, entryId, content, nowIso) {
+  const tags = extractTags(content);
+  const stmts = [env.DB.prepare("DELETE FROM entry_tags WHERE entry_id = ?").bind(entryId)];
+  for (const tag of tags) {
+    stmts.push(
+      env.DB.prepare("INSERT OR IGNORE INTO tags (name, created_at) VALUES (?, ?)").bind(tag, nowIso)
+    );
+    stmts.push(
+      env.DB.prepare("INSERT OR IGNORE INTO entry_tags (entry_id, tag_name) VALUES (?, ?)").bind(
+        entryId,
+        tag
+      )
+    );
+  }
+  await env.DB.batch(stmts);
+  return tags;
+}
+
+async function syncEntryFts(env, entryId, content) {
+  await env.DB.batch([
+    env.DB.prepare("DELETE FROM entries_fts WHERE entry_id = ?").bind(entryId),
+    env.DB.prepare("INSERT INTO entries_fts (entry_id, content) VALUES (?, ?)").bind(
+      entryId,
+      content
+    ),
+  ]);
+}
+
+async function cleanupOrphanMedia(env, candidateMd5s) {
+  if (!candidateMd5s || candidateMd5s.length === 0) return;
+  for (const md5 of candidateMd5s) {
+    const ref = await env.DB.prepare(
+      "SELECT COUNT(*) AS cnt FROM entry_media WHERE media_md5 = ?"
+    )
+      .bind(md5)
+      .first();
+    if ((ref?.cnt || 0) === 0) {
+      const m = await env.DB.prepare("SELECT r2_key FROM media WHERE md5 = ?").bind(md5).first();
+      if (m?.r2_key) {
+        await env.MEDIA.delete(m.r2_key).catch(() => {});
+      }
+      await env.DB.prepare("DELETE FROM media WHERE md5 = ?").bind(md5).run();
+    }
+  }
+}
+
+async function computeStreak(env, todayStr) {
+  const rows = await env.DB.prepare(
+    "SELECT DISTINCT entry_date FROM entries WHERE deleted_at IS NULL AND entry_date <= ? ORDER BY entry_date DESC LIMIT 366"
+  )
+    .bind(todayStr)
+    .all();
+
+  const dates = (rows.results || []).map((r) => r.entry_date);
+  if (dates.length === 0) return 0;
+
+  let expected = todayStr;
+  if (dates[0] !== todayStr) {
+    const yesterday = addDays(todayStr, -1);
+    if (dates[0] !== yesterday) return 0;
+    expected = yesterday;
+  }
+
+  let streak = 0;
+  for (const d of dates) {
+    if (d === expected) {
+      streak++;
+      expected = addDays(expected, -1);
+    } else {
+      break;
+    }
+  }
+  return streak;
+}
+
+async function buildExportData(env) {
+  const rows = await env.DB.prepare(
+    "SELECT id, content, entry_date, created_at, updated_at, pinned FROM entries WHERE deleted_at IS NULL ORDER BY entry_date DESC, created_at DESC"
+  ).all();
+  return await hydrateEntries(env, rows.results || []);
+}
+
+function renderMarkdownExport(entries, host = "") {
+  const titleSuffix = host ? ` (${host})` : "";
+  const lines = [`# 私人日记归档${titleSuffix}`, ``, `导出时间：${new Date().toISOString()}`, `总计：${entries.length} 条碎片`, ``];
+  let currentDate = null;
+  for (const e of entries) {
+    if (e.entry_date !== currentDate) {
+      currentDate = e.entry_date;
+      lines.push(`---`, ``, `## ${currentDate}`, ``);
+    }
+    const timePart = e.created_at.slice(11, 16);
+    lines.push(`### ${timePart}${e.pinned ? " (置顶)" : ""}`, ``, e.content, ``);
+    if (e.media?.length) {
+      for (const m of e.media) {
+        lines.push(`![${m.original_name || m.md5}](${m.r2_key})`);
+      }
+      lines.push(``);
+    }
+  }
+  return lines.join("\n");
+}
+
+async function handleApi(request, env, ctx) {
+  const url = new URL(request.url);
+  const path = url.pathname;
+  const method = request.method.toUpperCase();
+
+  // Defense-in-depth Cloudflare Access JWT verification
+  const auth = await authenticateRequest(request, env);
+  if (!auth.ok) {
+    return errorJson(auth.error, auth.status, "UNAUTHORIZED");
+  }
+
+  const offsetMin = getOffsetMinutes(env);
+  const todayStr = formatLocalDate(new Date(), offsetMin);
+
+  // GET /api/me
+  if (method === "GET" && path === "/api/me") {
+    const [stats, imgStats, streak] = await Promise.all([
+      env.DB.prepare(
+        `SELECT
+           COUNT(*) AS total_entries,
+           COUNT(DISTINCT entry_date) AS total_days,
+           SUM(CASE WHEN embedding_status = 'indexed' THEN 1 ELSE 0 END) AS indexed_count,
+           SUM(CASE WHEN embedding_status IN ('pending', 'failed') THEN 1 ELSE 0 END) AS pending_count
+         FROM entries WHERE deleted_at IS NULL`
+      ).first(),
+      env.DB.prepare("SELECT COUNT(*) AS total_images, COALESCE(SUM(size), 0) AS total_bytes FROM media").first(),
+      computeStreak(env, todayStr),
+    ]);
+
+    return json({
+      email: auth.email,
+      today: todayStr,
+      stats: {
+        total_entries: stats?.total_entries || 0,
+        total_days: stats?.total_days || 0,
+        indexed_count: stats?.indexed_count || 0,
+        pending_count: stats?.pending_count || 0,
+        total_images: imgStats?.total_images || 0,
+        total_bytes: imgStats?.total_bytes || 0,
+        streak_days: streak,
+      },
+    });
+  }
+
+  // GET /api/entries
+  if (method === "GET" && path === "/api/entries") {
+    const date = url.searchParams.get("date");
+    const month = url.searchParams.get("month");
+    const tag = url.searchParams.get("tag");
+    const q = (url.searchParams.get("q") || "").trim();
+    const trash = url.searchParams.get("trash") === "1";
+    const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 30)));
+    const offset = Math.max(0, Number(url.searchParams.get("offset") || 0));
+
+    const where = [trash ? "e.deleted_at IS NOT NULL" : "e.deleted_at IS NULL"];
+    const params = [];
+
+    if (date && isValidDateStr(date)) {
+      where.push("e.entry_date = ?");
+      params.push(date);
+    } else if (month && /^\d{4}-\d{2}$/.test(month)) {
+      where.push("e.entry_date LIKE ?");
+      params.push(`${month}-%`);
+    }
+
+    if (tag) {
+      where.push("EXISTS (SELECT 1 FROM entry_tags et WHERE et.entry_id = e.id AND et.tag_name = ?)");
+      params.push(tag);
+    }
+
+    if (q) {
+      const ftsQ = sanitizeFtsQuery(q);
+      if (ftsQ) {
+        where.push(
+          "(e.content LIKE ? OR e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?))"
+        );
+        params.push(`%${q}%`, ftsQ);
+      } else {
+        where.push("e.content LIKE ?");
+        params.push(`%${q}%`);
+      }
+    }
+
+    const whereSql = where.join(" AND ");
+    const [listRes, countRes] = await Promise.all([
+      env.DB.prepare(
+        `SELECT e.id, e.content, e.entry_date, e.created_at, e.updated_at, e.deleted_at, e.pinned, e.embedding_status
+         FROM entries e
+         WHERE ${whereSql}
+         ORDER BY ${trash ? "e.deleted_at DESC" : "e.pinned DESC, e.entry_date DESC, e.created_at DESC"}
+         LIMIT ? OFFSET ?`
+      )
+        .bind(...params, limit + 1, offset)
+        .all(),
+      env.DB.prepare(`SELECT COUNT(*) AS total FROM entries e WHERE ${whereSql}`)
+        .bind(...params)
+        .first(),
+    ]);
+
+    const rawRows = listRes.results || [];
+    const hasMore = rawRows.length > limit;
+    const pageRows = hasMore ? rawRows.slice(0, limit) : rawRows;
+    const entries = await hydrateEntries(env, pageRows);
+
+    return json({
+      entries,
+      total: countRes?.total || 0,
+      has_more: hasMore,
+      next_offset: hasMore ? offset + limit : null,
+    });
+  }
+
+  // POST /api/entries
+  if (method === "POST" && path === "/api/entries") {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return errorJson("请求体不是合法的 JSON。", 400);
+    }
+
+    const content = typeof body.content === "string" ? body.content.trim() : "";
+    const mediaMd5s = Array.isArray(body.media_md5s)
+      ? [...new Set(body.media_md5s.filter((x) => typeof x === "string" && /^[a-f0-9]{32}$/.test(x)))]
+      : [];
+
+    if (!content && mediaMd5s.length === 0) {
+      return errorJson("内容和图片不能同时为空。", 400);
+    }
+    if (content.length > 50000) {
+      return errorJson("单条日记内容不能超过 50,000 字。", 400);
+    }
+
+    const entryDate = isValidDateStr(body.entry_date) ? body.entry_date : todayStr;
+    const pinned = body.pinned ? 1 : 0;
+    const id = generateId();
+    const now = new Date().toISOString();
+
+    await env.DB.prepare(
+      `INSERT INTO entries (id, content, entry_date, created_at, updated_at, pinned, embedding_status)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending')`
+    )
+      .bind(id, content, entryDate, now, now, pinned)
+      .run();
+
+    await syncEntryTags(env, id, content, now);
+    await syncEntryFts(env, id, content);
+
+    if (mediaMd5s.length > 0) {
+      const mediaStmts = mediaMd5s.map((md5, idx) =>
+        env.DB.prepare(
+          "INSERT OR IGNORE INTO entry_media (entry_id, media_md5, sort_order) VALUES (?, ?, ?)"
+        ).bind(id, md5, idx)
+      );
+      await env.DB.batch(mediaStmts);
+    }
+
+    const createdRow = await env.DB.prepare(
+      "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+    )
+      .bind(id)
+      .first();
+    const [hydrated] = await hydrateEntries(env, [createdRow]);
+
+    // Non-blocking vector embedding
+    ctx.waitUntil(upsertEntryVector(env, createdRow));
+
+    return json({ entry: hydrated }, 201);
+  }
+
+  // Entry-specific routes: /api/entries/:id[/action]
+  const entryMatch = path.match(/^\/api\/entries\/([a-zA-Z0-9_-]+)(?:\/(restore|related))?$/);
+  if (entryMatch) {
+    const entryId = entryMatch[1];
+    const action = entryMatch[2];
+
+    if (method === "GET" && action === "related") {
+      const related = await findRelatedEntries(env, entryId, 5);
+      return json({ related });
+    }
+
+    if (method === "POST" && action === "restore") {
+      const row = await env.DB.prepare(
+        "SELECT id, content, entry_date FROM entries WHERE id = ? AND deleted_at IS NOT NULL"
+      )
+        .bind(entryId)
+        .first();
+      if (!row) return errorJson("回收站中未找到该条目。", 404, "NOT_FOUND");
+
+      await env.DB.prepare(
+        "UPDATE entries SET deleted_at = NULL, embedding_status = 'pending', updated_at = ? WHERE id = ?"
+      )
+        .bind(new Date().toISOString(), entryId)
+        .run();
+      await syncEntryFts(env, entryId, row.content);
+      ctx.waitUntil(upsertEntryVector(env, row));
+
+      const restored = await env.DB.prepare(
+        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+      )
+        .bind(entryId)
+        .first();
+      const [hydrated] = await hydrateEntries(env, [restored]);
+      return json({ entry: hydrated });
+    }
+
+    if (method === "PATCH" && !action) {
+      const existing = await env.DB.prepare(
+        "SELECT * FROM entries WHERE id = ? AND deleted_at IS NULL"
+      )
+        .bind(entryId)
+        .first();
+      if (!existing) return errorJson("日记不存在或已被删除。", 404, "NOT_FOUND");
+
+      let body;
+      try {
+        body = await request.json();
+      } catch {
+        return errorJson("请求体不是合法的 JSON。", 400);
+      }
+
+      const content = typeof body.content === "string" ? body.content.trim() : existing.content;
+      const entryDate = isValidDateStr(body.entry_date) ? body.entry_date : existing.entry_date;
+      const pinned = typeof body.pinned === "boolean" ? (body.pinned ? 1 : 0) : existing.pinned;
+      const now = new Date().toISOString();
+      const contentChanged = content !== existing.content || entryDate !== existing.entry_date;
+
+      await env.DB.prepare(
+        `UPDATE entries
+         SET content = ?, entry_date = ?, pinned = ?, updated_at = ?,
+             embedding_status = CASE WHEN ? THEN 'pending' ELSE embedding_status END
+         WHERE id = ?`
+      )
+        .bind(content, entryDate, pinned, now, contentChanged ? 1 : 0, entryId)
+        .run();
+
+      if (typeof body.content === "string") {
+        await syncEntryTags(env, entryId, content, now);
+        await syncEntryFts(env, entryId, content);
+      }
+
+      if (Array.isArray(body.media_md5s)) {
+        const prevMedia = await env.DB.prepare(
+          "SELECT media_md5 FROM entry_media WHERE entry_id = ?"
+        )
+          .bind(entryId)
+          .all();
+        const prevList = (prevMedia.results || []).map((r) => r.media_md5);
+        const nextList = [
+          ...new Set(body.media_md5s.filter((x) => typeof x === "string" && /^[a-f0-9]{32}$/.test(x))),
+        ];
+
+        const stmts = [env.DB.prepare("DELETE FROM entry_media WHERE entry_id = ?").bind(entryId)];
+        nextList.forEach((md5, idx) => {
+          stmts.push(
+            env.DB.prepare(
+              "INSERT OR IGNORE INTO entry_media (entry_id, media_md5, sort_order) VALUES (?, ?, ?)"
+            ).bind(entryId, md5, idx)
+          );
+        });
+        await env.DB.batch(stmts);
+
+        const removed = prevList.filter((m) => !nextList.includes(m));
+        if (removed.length > 0) {
+          ctx.waitUntil(cleanupOrphanMedia(env, removed));
+        }
+      }
+
+      const updatedRow = await env.DB.prepare(
+        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+      )
+        .bind(entryId)
+        .first();
+      const [hydrated] = await hydrateEntries(env, [updatedRow]);
+
+      if (contentChanged) {
+        ctx.waitUntil(upsertEntryVector(env, updatedRow));
+      }
+
+      return json({ entry: hydrated });
+    }
+
+    if (method === "DELETE" && !action) {
+      const permanent = url.searchParams.get("permanent") === "1";
+      const existing = await env.DB.prepare("SELECT id, deleted_at FROM entries WHERE id = ?")
+        .bind(entryId)
+        .first();
+      if (!existing) return errorJson("日记不存在。", 404, "NOT_FOUND");
+
+      if (permanent || existing.deleted_at) {
+        const linked = await env.DB.prepare(
+          "SELECT media_md5 FROM entry_media WHERE entry_id = ?"
+        )
+          .bind(entryId)
+          .all();
+        const md5s = (linked.results || []).map((r) => r.media_md5);
+
+        await env.DB.batch([
+          env.DB.prepare("DELETE FROM entries_fts WHERE entry_id = ?").bind(entryId),
+          env.DB.prepare("DELETE FROM entry_tags WHERE entry_id = ?").bind(entryId),
+          env.DB.prepare("DELETE FROM entry_media WHERE entry_id = ?").bind(entryId),
+          env.DB.prepare("DELETE FROM entries WHERE id = ?").bind(entryId),
+        ]);
+        ctx.waitUntil(Promise.all([deleteEntryVector(env, entryId), cleanupOrphanMedia(env, md5s)]));
+        return json({ deleted: true, permanent: true });
+      } else {
+        const now = new Date().toISOString();
+        await env.DB.batch([
+          env.DB.prepare("UPDATE entries SET deleted_at = ?, updated_at = ? WHERE id = ?").bind(
+            now,
+            now,
+            entryId
+          ),
+          env.DB.prepare("DELETE FROM entries_fts WHERE entry_id = ?").bind(entryId),
+        ]);
+        ctx.waitUntil(deleteEntryVector(env, entryId));
+        return json({ deleted: true, permanent: false });
+      }
+    }
+  }
+
+  // GET /api/calendar
+  if (method === "GET" && path === "/api/calendar") {
+    const startParam = url.searchParams.get("start");
+    const endParam = url.searchParams.get("end");
+    const start = isValidDateStr(startParam) ? startParam : addDays(todayStr, -365);
+    const end = isValidDateStr(endParam) ? endParam : todayStr;
+
+    const rows = await env.DB.prepare(
+      `SELECT entry_date, COUNT(*) AS count
+       FROM entries
+       WHERE deleted_at IS NULL AND entry_date >= ? AND entry_date <= ?
+       GROUP BY entry_date
+       ORDER BY entry_date ASC`
+    )
+      .bind(start, end)
+      .all();
+
+    const counts = {};
+    let total = 0;
+    for (const r of rows.results || []) {
+      counts[r.entry_date] = r.count;
+      total += r.count;
+    }
+
+    return json({ start, end, today: todayStr, total, counts });
+  }
+
+  // GET /api/on-this-day
+  if (method === "GET" && path === "/api/on-this-day") {
+    const dateParam = url.searchParams.get("date");
+    const baseDate = isValidDateStr(dateParam) ? dateParam : todayStr;
+    const mmdd = baseDate.slice(5); // MM-DD
+    const currentYear = baseDate.slice(0, 4);
+
+    const rows = await env.DB.prepare(
+      `SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status
+       FROM entries
+       WHERE deleted_at IS NULL AND substr(entry_date, 6, 5) = ? AND substr(entry_date, 1, 4) < ?
+       ORDER BY entry_date DESC, created_at DESC
+       LIMIT 20`
+    )
+      .bind(mmdd, currentYear)
+      .all();
+
+    const entries = await hydrateEntries(env, rows.results || []);
+    return json({ mmdd, entries });
+  }
+
+  // GET /api/tags
+  if (method === "GET" && path === "/api/tags") {
+    const rows = await env.DB.prepare(
+      `SELECT et.tag_name AS name, COUNT(*) AS count
+       FROM entry_tags et
+       JOIN entries e ON e.id = et.entry_id
+       WHERE e.deleted_at IS NULL
+       GROUP BY et.tag_name
+       ORDER BY count DESC, et.tag_name ASC
+       LIMIT 100`
+    ).all();
+
+    return json({ tags: rows.results || [] });
+  }
+
+  // POST /api/media/upload (Lossless binary upload to R2, MD5 content-addressed)
+  if (method === "POST" && path === "/api/media/upload") {
+    let buffer;
+    let declaredMime = "";
+    let originalName = "";
+    let width = null;
+    let height = null;
+
+    const ct = request.headers.get("content-type") || "";
+    if (ct.includes("multipart/form-data")) {
+      const form = await request.formData();
+      const file = form.get("file");
+      if (!file || typeof file === "string") {
+        return errorJson("未检测到图片文件字段 file。", 400);
+      }
+      if (file.size > MAX_IMAGE_BYTES) {
+        return errorJson("单张原图不能超过 30 MB。", 413, "FILE_TOO_LARGE");
+      }
+      buffer = await file.arrayBuffer();
+      declaredMime = file.type || "";
+      originalName = (file.name || "").slice(0, 200);
+      const w = Number(form.get("width"));
+      const h = Number(form.get("height"));
+      if (Number.isFinite(w) && w > 0) width = Math.round(w);
+      if (Number.isFinite(h) && h > 0) height = Math.round(h);
+    } else {
+      buffer = await request.arrayBuffer();
+      if (buffer.byteLength > MAX_IMAGE_BYTES) {
+        return errorJson("单张原图不能超过 30 MB。", 413, "FILE_TOO_LARGE");
+      }
+      declaredMime = ct;
+      originalName = decodeURIComponent(request.headers.get("x-file-name") || "").slice(0, 200);
+    }
+
+    if (!buffer || buffer.byteLength === 0) {
+      return errorJson("上传文件为空。", 400);
+    }
+
+    const fmt = detectImageFormat(buffer, declaredMime);
+    if (!fmt) {
+      return errorJson("不支持的图片格式（支持 PNG / JPG / WebP / GIF / AVIF / HEIC / BMP / TIFF）。", 415);
+    }
+
+    const md5 = await md5Hex(buffer);
+    const r2Key = `images/${md5}.${fmt.ext}`;
+
+    // Deduplicate lossless content by MD5
+    const existing = await env.DB.prepare("SELECT * FROM media WHERE md5 = ?").bind(md5).first();
+    if (existing) {
+      // Ensure object still exists in R2
+      const head = await env.MEDIA.head(existing.r2_key);
+      if (head) {
+        return json({
+          media: {
+            md5: existing.md5,
+            r2_key: existing.r2_key,
+            url: `/api/media/${existing.md5}.${existing.ext}`,
+            mime_type: existing.mime_type,
+            size: existing.size,
+            width: existing.width,
+            height: existing.height,
+            original_name: existing.original_name,
+            deduplicated: true,
+          },
+        });
+      }
+    }
+
+    // Store raw lossless bytes in R2 with MD5 integrity verification
+    await env.MEDIA.put(r2Key, buffer, {
+      md5,
+      httpMetadata: {
+        contentType: fmt.mime,
+        cacheControl: "private, max-age=31536000, immutable",
+      },
+      customMetadata: {
+        md5,
+        originalName: originalName || `${md5}.${fmt.ext}`,
+      },
+    });
+
+    const now = new Date().toISOString();
+    await env.DB.prepare(
+      `INSERT INTO media (md5, r2_key, ext, mime_type, size, width, height, original_name, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(md5) DO UPDATE SET
+         r2_key = excluded.r2_key,
+         mime_type = excluded.mime_type,
+         size = excluded.size,
+         width = COALESCE(excluded.width, media.width),
+         height = COALESCE(excluded.height, media.height)`
+    )
+      .bind(md5, r2Key, fmt.ext, fmt.mime, buffer.byteLength, width, height, originalName, now)
+      .run();
+
+    return json(
+      {
+        media: {
+          md5,
+          r2_key: r2Key,
+          url: `/api/media/${md5}.${fmt.ext}`,
+          mime_type: fmt.mime,
+          size: buffer.byteLength,
+          width,
+          height,
+          original_name: originalName,
+          deduplicated: false,
+        },
+      },
+      201
+    );
+  }
+
+  // GET /api/media/:md5.:ext
+  const mediaMatch = path.match(/^\/api\/media\/([a-f0-9]{32}\.[a-z0-9]{2,5})$/);
+  if (method === "GET" && mediaMatch) {
+    const filename = mediaMatch[1];
+    const etag = `"${filename.split(".")[0]}"`;
+    if (request.headers.get("if-none-match") === etag) {
+      return new Response(null, {
+        status: 304,
+        headers: {
+          etag,
+          "cache-control": "private, max-age=31536000, immutable",
+        },
+      });
+    }
+
+    const obj = await env.MEDIA.get(`images/${filename}`);
+    if (!obj) {
+      return errorJson("图片不存在。", 404, "NOT_FOUND");
+    }
+
+    const headers = new Headers();
+    obj.writeHttpMetadata(headers);
+    headers.set("etag", etag);
+    headers.set("cache-control", "private, max-age=31536000, immutable");
+    headers.set("x-content-type-options", "nosniff");
+    if (obj.size != null) headers.set("content-length", String(obj.size));
+
+    return new Response(obj.body, { status: 200, headers });
+  }
+
+  // POST /api/ai/recall
+  if (method === "POST" && path === "/api/ai/recall") {
+    let body;
+    try {
+      body = await request.json();
+    } catch {
+      return errorJson("请求体不是合法的 JSON。", 400);
+    }
+    const result = await recallMemories(env, {
+      query: body.query,
+      year: body.year,
+      limit: Math.min(12, Math.max(3, Number(body.limit || 8))),
+    });
+    return json(result);
+  }
+
+  // GET /api/ai/summaries
+  if (method === "GET" && path === "/api/ai/summaries") {
+    const rows = await env.DB.prepare(
+      "SELECT * FROM ai_summaries ORDER BY end_date DESC, created_at DESC LIMIT 36"
+    ).all();
+    const summaries = (rows.results || []).map((r) => ({
+      ...r,
+      highlights: r.highlights_json ? JSON.parse(r.highlights_json) : null,
+    }));
+    return json({ summaries });
+  }
+
+  // POST /api/ai/summaries/generate
+  if (method === "POST" && path === "/api/ai/summaries/generate") {
+    let body = {};
+    try {
+      body = await request.json();
+    } catch {
+      body = {};
+    }
+
+    const periodType = ["week", "month", "custom"].includes(body.period_type)
+      ? body.period_type
+      : "week";
+    const force = Boolean(body.force);
+    let startDate;
+    let endDate;
+    let periodKey;
+
+    if (periodType === "week") {
+      const refDate = isValidDateStr(body.date) ? body.date : todayStr;
+      ({ startDate, endDate, periodKey } = getWeekRange(refDate));
+    } else if (periodType === "month") {
+      const ym = /^\d{4}-\d{2}$/.test(body.month || "") ? body.month : todayStr.slice(0, 7);
+      ({ startDate, endDate, periodKey } = getMonthRange(ym));
+    } else {
+      if (!isValidDateStr(body.start_date) || !isValidDateStr(body.end_date)) {
+        return errorJson("自定义总结需要合法的 start_date 和 end_date (YYYY-MM-DD)。", 400);
+      }
+      startDate = body.start_date;
+      endDate = body.end_date;
+      if (startDate > endDate) {
+        return errorJson("开始日期不能晚于结束日期。", 400);
+      }
+      periodKey = `${startDate}..${endDate}`;
+    }
+
+    const summary = await generatePeriodSummary(env, {
+      periodType,
+      periodKey,
+      startDate,
+      endDate,
+      force,
+    });
+    return json({ summary });
+  }
+
+  // POST /api/ai/reindex
+  if (method === "POST" && path === "/api/ai/reindex") {
+    const result = await syncPendingEmbeddings(env, 30);
+    return json(result);
+  }
+
+  // GET /api/export
+  if (method === "GET" && path === "/api/export") {
+    const format = url.searchParams.get("format") === "json" ? "json" : "md";
+    const entries = await buildExportData(env);
+
+    if (format === "json") {
+      return new Response(
+        JSON.stringify({ exported_at: new Date().toISOString(), count: entries.length, entries }, null, 2),
+        {
+          status: 200,
+          headers: {
+            "content-type": "application/json; charset=utf-8",
+            "content-disposition": `attachment; filename="diary-${todayStr}.json"`,
+            "cache-control": "no-store",
+          },
+        }
+      );
+    }
+
+    const md = renderMarkdownExport(entries, url.host);
+    return new Response(md, {
+      status: 200,
+      headers: {
+        "content-type": "text/markdown; charset=utf-8",
+        "content-disposition": `attachment; filename="diary-${todayStr}.md"`,
+        "cache-control": "no-store",
+      },
+    });
+  }
+
+  return errorJson("接口不存在。", 404, "NOT_FOUND");
+}
+
+export default {
+  async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/")) {
+      try {
+        return await handleApi(request, env, ctx);
+      } catch (err) {
+        console.error(
+          JSON.stringify({
+            event: "api_unhandled_error",
+            path: url.pathname,
+            method: request.method,
+            error: String(err?.stack || err),
+          })
+        );
+        return errorJson("服务器处理失败，请稍后重试。", 500, "INTERNAL_ERROR");
+      }
+    }
+
+    if (env.ASSETS) {
+      return env.ASSETS.fetch(request);
+    }
+    return new Response("Not Found", { status: 404 });
+  },
+
+  async scheduled(controller, env, ctx) {
+    const offsetMin = getOffsetMinutes(env);
+    const todayStr = formatLocalDate(new Date(), offsetMin);
+
+    const job = async () => {
+      // 1. Always catch up any pending/failed vector embeddings
+      const syncRes = await syncPendingEmbeddings(env, 40);
+
+      // 2. Weekly cron (Sunday 23:00 UTC+8): weekly AI summary + R2 snapshot backup
+      if (controller.cron === "0 15 * * SUN") {
+        const week = getWeekRange(todayStr);
+        await generatePeriodSummary(env, { periodType: "week", ...week, force: false });
+
+        const entries = await buildExportData(env);
+        if (entries.length > 0 && env.MEDIA) {
+          await Promise.all([
+            env.MEDIA.put(
+              `backups/diary-${todayStr}.json`,
+              JSON.stringify({ exported_at: new Date().toISOString(), entries }, null, 2),
+              { httpMetadata: { contentType: "application/json; charset=utf-8" } }
+            ),
+            env.MEDIA.put(`backups/diary-${todayStr}.md`, renderMarkdownExport(entries), {
+              httpMetadata: { contentType: "text/markdown; charset=utf-8" },
+            }),
+          ]);
+        }
+      }
+
+      // 3. Monthly cron (1st of month 00:00 UTC+8): summarize previous month
+      if (controller.cron === "0 16 1 * *") {
+        const prevMonthDate = addDays(todayStr, -1);
+        const month = getMonthRange(prevMonthDate.slice(0, 7));
+        await generatePeriodSummary(env, { periodType: "month", ...month, force: false });
+      }
+
+      console.log(JSON.stringify({ event: "cron_complete", cron: controller.cron, syncRes }));
+    };
+
+    ctx.waitUntil(job());
+  },
+};

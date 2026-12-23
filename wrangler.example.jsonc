@@ -1,0 +1,64 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "riji-diary",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-12-23",
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    "not_found_handling": "single-page-application",
+    "run_worker_first": ["/api/*"]
+  },
+  "routes": [
+    {
+      "pattern": "diary.example.com",
+      "custom_domain": true
+    }
+  ],
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "riji-diary",
+      "database_id": "YOUR_D1_DATABASE_ID",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "r2_buckets": [
+    {
+      "binding": "MEDIA",
+      "bucket_name": "riji-diary-media"
+    }
+  ],
+  "vectorize": [
+    {
+      "binding": "VEC",
+      "index_name": "riji-diary-vec"
+    }
+  ],
+  "ai": {
+    "binding": "AI"
+  },
+  "triggers": {
+    "crons": [
+      "0 15 * * SUN",
+      "0 16 1 * *"
+    ]
+  },
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 1,
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "vars": {
+    "ACCESS_TEAM_DOMAIN": "your-team.cloudflareaccess.com",
+    "ACCESS_AUD": "YOUR_CLOUDFLARE_ACCESS_AUD",
+    "OWNER_EMAIL": "you@example.com",
+    "EMBEDDING_MODEL": "@cf/baai/bge-m3",
+    "CHAT_MODEL": "@cf/zai-org/glm-4.7-flash",
+    "FALLBACK_CHAT_MODEL": "@cf/meta/llama-3.3-70b-instruct-fp8-fast",
+    "TIMEZONE_OFFSET_MINUTES": "480"
+  }
+}

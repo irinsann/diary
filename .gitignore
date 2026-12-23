@@ -1,0 +1,9 @@
+# Local deployment config containing private IDs, Access AUD, and email
+wrangler.jsonc
+.dev.vars
+.wrangler/
+
+# Dependencies & OS files
+node_modules/
+.DS_Store
+Thumbs.db
