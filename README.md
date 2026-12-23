@@ -25,7 +25,8 @@
 ├── migrations/
 │   └── 0001_init.sql          # D1 表结构与 SQLite FTS5 全文索引
 ├── public/                    # 零构建原生 ES Modules 前端（Workers Static Assets）
-│   ├── index.html
+│   ├── index.html             # 公开封面首页（点击登录后跳转 /app）
+│   ├── app.html               # 受保护的日记主应用界面（/app）
 │   ├── styles.css
 │   ├── app.js
 │   ├── markdown.js
@@ -71,8 +72,9 @@ npx wrangler vectorize create-metadata-index riji-diary-vec --property-name=entr
 ### 3. 配置 Cloudflare Access
 
 1. 在 Cloudflare Zero Trust → **Access** → **Applications** 新建 Self-hosted 应用，绑定你的自定义域名（如 `diary.example.com`）。
-2. 添加 Allow 策略，仅允许你的个人邮箱登录（如使用 One-time PIN 邮箱验证码）。
-3. 复制应用的 **Application Audience (AUD) Tag** 与你的 Team Domain（`<team>.cloudflareaccess.com`），连同你的 `OWNER_EMAIL` 和自定义域名填入 `wrangler.jsonc`。
+2. 在 **Destinations → Manage public paths** 中仅放行公开封面页所需路径：`/`、`/icon.svg`、`/manifest.json`，其余路径（`/app`、`/api/*` 及脚本样式）全部受 Access 保护。
+3. 添加 Allow 策略，仅允许你的个人邮箱登录（如使用 One-time PIN 邮箱验证码）。
+4. 复制应用的 **Application Audience (AUD) Tag** 与你的 Team Domain（`<team>.cloudflareaccess.com`），连同你的 `OWNER_EMAIL` 和自定义域名填入 `wrangler.jsonc`。
 
 ### 4. 部署上线
 

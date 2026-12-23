@@ -2,7 +2,7 @@
   "name": "日迹",
   "short_name": "日迹",
   "description": "全 Cloudflare 托管的私人碎片日记",
-  "start_url": "/",
+  "start_url": "/app",
   "display": "standalone",
   "background_color": "#F5F7F6",
   "theme_color": "#2B5B53",

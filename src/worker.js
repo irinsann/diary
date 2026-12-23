@@ -838,6 +838,45 @@ export default {
       }
     }
 
+    // Public editorial landing page at "/" (reflects active Access session if already signed in)
+    if (url.pathname === "/" || url.pathname === "/index.html") {
+      if (!env.ASSETS) return new Response("Not Found", { status: 404 });
+      const assetRes = await env.ASSETS.fetch(new Request(new URL("/index.html", url), { method: "GET" }));
+      let html = await assetRes.text();
+      try {
+        const auth = await authenticateRequest(request, env);
+        if (auth.ok) {
+          html = html.replace('data-authenticated="false"', 'data-authenticated="true"');
+        }
+      } catch {
+        // Ignore auth errors on public landing page
+      }
+      return new Response(html, {
+        status: 200,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "private, no-store",
+        },
+      });
+    }
+
+    // Protected diary application at "/app" (gated by Cloudflare Access + Worker JWT verification)
+    if (url.pathname === "/app" || url.pathname === "/app/" || url.pathname.startsWith("/app/")) {
+      const auth = await authenticateRequest(request, env);
+      if (!auth.ok) {
+        return Response.redirect(new URL("/", url).toString(), 302);
+      }
+      if (!env.ASSETS) return new Response("Not Found", { status: 404 });
+      const assetRes = await env.ASSETS.fetch(new Request(new URL("/app.html", url), { method: "GET" }));
+      return new Response(assetRes.body, {
+        status: assetRes.status,
+        headers: {
+          "content-type": "text/html; charset=utf-8",
+          "cache-control": "private, no-store",
+        },
+      });
+    }
+
     if (env.ASSETS) {
       return env.ASSETS.fetch(request);
     }

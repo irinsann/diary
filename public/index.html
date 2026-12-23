@@ -1,10 +1,10 @@
 <!doctype html>
-<html lang="zh-CN">
+<html lang="zh-CN" data-authenticated="false">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
     <meta name="theme-color" content="#F5F7F6" media="(prefers-color-scheme: light)" />
-    <meta name="theme-color" content="#131918" media="(prefers-color-scheme: dark)" />
+    <meta name="theme-color" content="#121817" media="(prefers-color-scheme: dark)" />
     <title>日迹</title>
     <link rel="icon" type="image/svg+xml" href="/icon.svg" />
     <link rel="manifest" href="/manifest.json" />
@@ -14,276 +14,461 @@
       href="https://fonts.googleapis.com/css2?family=Noto+Serif+SC:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@400;500;600&display=swap"
       rel="stylesheet"
     />
-    <link rel="stylesheet" href="/styles.css" />
+    <style>
+      :root {
+        color-scheme: light;
+        --bg-canvas: #f5f7f6;
+        --bg-surface: #ffffff;
+        --bg-subtle: #edf2f0;
+        --bg-hover: #e5ece9;
+        --border-hairline: #dce4e1;
+        --border-strong: #c4d1cc;
+        --ink-primary: #182220;
+        --ink-secondary: #4c5d59;
+        --ink-muted: #7f908b;
+        --accent: #2b5b53;
+        --accent-hover: #214841;
+        --accent-soft: #e0ece8;
+        --accent-ink: #ffffff;
+        --font-serif: "Noto Serif SC", "Songti SC", "STSong", "Source Han Serif SC", Georgia, serif;
+        --font-sans: "Plus Jakarta Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+      }
+
+      @media (prefers-color-scheme: dark) {
+        :root:not([data-theme="light"]) {
+          color-scheme: dark;
+          --bg-canvas: #121817;
+          --bg-surface: #192120;
+          --bg-subtle: #1e2826;
+          --bg-hover: #25322f;
+          --border-hairline: #273431;
+          --border-strong: #374844;
+          --ink-primary: #e6eeeb;
+          --ink-secondary: #a4b4af;
+          --ink-muted: #71837e;
+          --accent: #7cb8ac;
+          --accent-hover: #93cabf;
+          --accent-soft: #213733;
+          --accent-ink: #0f1b19;
+        }
+      }
+
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --bg-canvas: #121817;
+        --bg-surface: #192120;
+        --bg-subtle: #1e2826;
+        --bg-hover: #25322f;
+        --border-hairline: #273431;
+        --border-strong: #374844;
+        --ink-primary: #e6eeeb;
+        --ink-secondary: #a4b4af;
+        --ink-muted: #71837e;
+        --accent: #7cb8ac;
+        --accent-hover: #93cabf;
+        --accent-soft: #213733;
+        --accent-ink: #0f1b19;
+      }
+
+      *,
+      *::before,
+      *::after {
+        box-sizing: border-box;
+      }
+
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        min-height: 100dvh;
+        background: var(--bg-canvas);
+        color: var(--ink-primary);
+        font-family: var(--font-sans);
+        font-size: 15px;
+        line-height: 1.65;
+        -webkit-font-smoothing: antialiased;
+        text-rendering: optimizeLegibility;
+      }
+
+      body {
+        display: flex;
+        flex-direction: column;
+        min-height: 100dvh;
+        background-image:
+          radial-gradient(circle at 18% 12%, color-mix(in srgb, var(--accent-soft) 55%, transparent) 0%, transparent 46%),
+          radial-gradient(circle at 86% 88%, color-mix(in srgb, var(--accent-soft) 35%, transparent) 0%, transparent 42%);
+      }
+
+      :focus-visible {
+        outline: 2px solid var(--accent);
+        outline-offset: 3px;
+        border-radius: 6px;
+      }
+
+      .top-chrome {
+        width: 100%;
+        max-width: 760px;
+        margin: 0 auto;
+        padding: 26px 28px 0;
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+      }
+
+      .site-domain {
+        font-size: 12.5px;
+        letter-spacing: 0.06em;
+        color: var(--ink-muted);
+        font-variant-numeric: tabular-nums;
+      }
+
+      .theme-btn {
+        width: 34px;
+        height: 34px;
+        border: 0;
+        border-radius: 8px;
+        background: transparent;
+        color: var(--ink-secondary);
+        display: grid;
+        place-items: center;
+        cursor: pointer;
+        transition: background-color 140ms ease, color 140ms ease;
+      }
+
+      .theme-btn:hover {
+        background: var(--bg-hover);
+        color: var(--ink-primary);
+      }
+
+      .stage {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 36px 24px 56px;
+      }
+
+      .cover {
+        width: 100%;
+        max-width: 488px;
+        padding: 44px 42px 38px;
+        background: var(--bg-surface);
+        border: 1px solid var(--border-hairline);
+        border-radius: 14px;
+        box-shadow: 0 1px 2px rgba(18, 24, 23, 0.03), 0 18px 44px -28px rgba(18, 24, 23, 0.14);
+        animation: cover-rise 360ms cubic-bezier(0.22, 1, 0.36, 1) both;
+      }
+
+      @keyframes cover-rise {
+        from {
+          opacity: 0;
+          transform: translateY(8px);
+        }
+        to {
+          opacity: 1;
+          transform: translateY(0);
+        }
+      }
+
+      .date-ledger {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 12px;
+        padding-bottom: 22px;
+        margin-bottom: 30px;
+        border-bottom: 1px solid var(--border-hairline);
+        color: var(--ink-muted);
+        font-size: 12.5px;
+        letter-spacing: 0.04em;
+        font-variant-numeric: tabular-nums;
+      }
+
+      .date-badge {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+      }
+
+      .status-dot {
+        width: 6px;
+        height: 6px;
+        border-radius: 50%;
+        background: var(--border-strong);
+      }
+
+      html[data-authenticated="true"] .status-dot {
+        background: var(--accent);
+      }
+
+      .identity {
+        display: flex;
+        align-items: center;
+        gap: 18px;
+        margin-bottom: 22px;
+      }
+
+      .seal {
+        width: 48px;
+        height: 48px;
+        border: 1.5px solid var(--accent);
+        border-radius: 9px;
+        display: grid;
+        place-items: center;
+        font-family: var(--font-serif);
+        font-size: 24px;
+        font-weight: 600;
+        color: var(--accent);
+        flex-shrink: 0;
+        background: color-mix(in srgb, var(--accent-soft) 40%, transparent);
+      }
+
+      .title-group {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+      }
+
+      h1 {
+        margin: 0;
+        font-family: var(--font-serif);
+        font-size: 28px;
+        font-weight: 600;
+        letter-spacing: 0.08em;
+        line-height: 1.2;
+        color: var(--ink-primary);
+      }
+
+      .subtitle {
+        margin: 0;
+        font-size: 13.5px;
+        color: var(--ink-secondary);
+        letter-spacing: 0.02em;
+      }
+
+      .epigraph {
+        margin: 0 0 32px;
+        padding-left: 14px;
+        border-left: 2px solid var(--border-hairline);
+        font-family: var(--font-serif);
+        font-size: 14.5px;
+        line-height: 1.85;
+        color: var(--ink-secondary);
+      }
+
+      .actions {
+        display: flex;
+        flex-direction: column;
+        gap: 14px;
+      }
+
+      .enter-btn {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 10px;
+        width: 100%;
+        height: 46px;
+        padding: 0 20px;
+        border-radius: 9px;
+        background: var(--accent);
+        color: var(--accent-ink);
+        font-size: 14.5px;
+        font-weight: 500;
+        letter-spacing: 0.04em;
+        text-decoration: none;
+        transition: background-color 150ms ease, transform 120ms ease;
+      }
+
+      .enter-btn:hover {
+        background: var(--accent-hover);
+      }
+
+      .enter-btn:active {
+        transform: translateY(1px);
+      }
+
+      .enter-btn svg {
+        transition: transform 150ms ease;
+      }
+
+      .enter-btn:hover svg {
+        transform: translateX(2px);
+      }
+
+      .auth-note {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 12px;
+        font-size: 12.5px;
+        color: var(--ink-muted);
+      }
+
+      .auth-note-left {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+      }
+
+      .logout-link {
+        color: var(--ink-muted);
+        text-decoration: none;
+        transition: color 140ms ease;
+      }
+
+      .logout-link:hover {
+        color: var(--ink-primary);
+        text-decoration: underline;
+        text-underline-offset: 3px;
+      }
+
+      .colophon {
+        margin-top: 30px;
+        padding-top: 18px;
+        border-top: 1px solid var(--border-hairline);
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        flex-wrap: wrap;
+        gap: 8px;
+        font-size: 11.5px;
+        color: var(--ink-muted);
+        letter-spacing: 0.03em;
+      }
+
+      [hidden] {
+        display: none !important;
+      }
+
+      @media (max-width: 560px) {
+        .top-chrome {
+          padding: 18px 20px 0;
+        }
+        .stage {
+          padding: 20px 18px 40px;
+        }
+        .cover {
+          padding: 32px 24px 28px;
+        }
+        h1 {
+          font-size: 24px;
+        }
+      }
+
+      @media (prefers-reduced-motion: reduce) {
+        .cover,
+        .enter-btn,
+        .enter-btn svg,
+        .theme-btn {
+          animation: none !important;
+          transition: none !important;
+        }
+      }
+    </style>
   </head>
   <body>
-    <div id="app" class="shell">
-      <!-- Mobile top bar -->
-      <header class="mobile-bar">
-        <button id="btn-mobile-drawer" class="icon-btn" type="button" aria-label="打开日历与侧栏">
-          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round">
-            <rect x="3" y="4" width="18" height="17" rx="2" />
-            <line x1="16" y1="2" x2="16" y2="6" />
-            <line x1="8" y1="2" x2="8" y2="6" />
-            <line x1="3" y1="10" x2="21" y2="10" />
-          </svg>
-        </button>
-        <div class="brand-inline">
-          <span class="brand-mark">日迹</span>
-          <span id="mobile-active-filter" class="mobile-filter-hint"></span>
+    <header class="top-chrome">
+      <span id="site-domain" class="site-domain"></span>
+      <button id="btn-theme" class="theme-btn" type="button" aria-label="切换明暗主题" title="切换明暗主题"></button>
+    </header>
+
+    <main class="stage">
+      <section class="cover" aria-label="日迹入口">
+        <div class="date-ledger">
+          <span id="today-date"></span>
+          <span class="date-badge">
+            <span class="status-dot" aria-hidden="true"></span>
+            <span id="auth-pill">私密空间</span>
+          </span>
         </div>
-        <button id="btn-theme-mobile" class="icon-btn" type="button" aria-label="切换明暗主题"></button>
-      </header>
 
-      <div id="drawer-backdrop" class="drawer-backdrop" hidden></div>
-
-      <!-- Left Rail: Brand, Calendar, Activity Matrix, Tags, Archive Tools -->
-      <aside id="sidebar" class="sidebar" aria-label="日历与导航">
-        <div class="sidebar-head">
-          <button id="btn-reset-home" class="brand" type="button" title="回到全部碎片">
-            <span class="brand-seal" aria-hidden="true">迹</span>
-            <span class="brand-text">
-              <span class="brand-title">日迹</span>
-              <span id="brand-domain" class="brand-domain"></span>
-            </span>
-          </button>
-          <div class="sidebar-head-actions">
-            <button id="btn-theme" class="icon-btn" type="button" aria-label="切换明暗主题" title="切换明暗主题"></button>
-            <button id="btn-close-drawer" class="icon-btn mobile-only" type="button" aria-label="关闭侧栏">
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
+        <div class="identity">
+          <div class="seal" aria-hidden="true">迹</div>
+          <div class="title-group">
+            <h1>日迹</h1>
+            <p class="subtitle">私人碎片日记 · 仅本人可见</p>
           </div>
         </div>
 
-        <!-- Quiet numeric ledger -->
-        <div class="ledger" id="stats-ledger" aria-label="记录统计">
-          <div class="ledger-item">
-            <span class="ledger-num" id="stat-entries">0</span>
-            <span class="ledger-label">条碎片</span>
-          </div>
-          <div class="ledger-item">
-            <span class="ledger-num" id="stat-days">0</span>
-            <span class="ledger-label">天记录</span>
-          </div>
-          <div class="ledger-item">
-            <span class="ledger-num" id="stat-streak">0</span>
-            <span class="ledger-label">天连续</span>
-          </div>
-        </div>
+        <p class="epigraph">
+          安放零散念头、无损影像与往日回响的私密手账。内容不对外公开，需验证身份后进入。
+        </p>
 
-        <!-- Month Calendar -->
-        <section class="rail-block" aria-label="月历视图">
-          <div class="cal-header">
-            <button id="cal-month-label" class="cal-month-btn" type="button" title="按整月筛选"></button>
-            <div class="cal-nav">
-              <button id="cal-prev" class="icon-btn-sm" type="button" aria-label="上个月">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 18 9 12 15 6" /></svg>
-              </button>
-              <button id="cal-today" class="text-btn-xs" type="button">今天</button>
-              <button id="cal-next" class="icon-btn-sm" type="button" aria-label="下个月">
-                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 18 15 12 9 6" /></svg>
-              </button>
-            </div>
-          </div>
-          <div class="cal-weekdays" aria-hidden="true">
-            <span>一</span><span>二</span><span>三</span><span>四</span><span>五</span><span>六</span><span>日</span>
-          </div>
-          <div id="cal-grid" class="cal-grid"></div>
-        </section>
-
-        <!-- 22-week Activity Heatmap -->
-        <section class="rail-block" aria-label="近期活跃热力图">
-          <div class="rail-heading">
-            <span>足迹</span>
-            <span id="heatmap-caption" class="rail-sub"></span>
-          </div>
-          <div id="heatmap-grid" class="heatmap-grid" role="grid"></div>
-        </section>
-
-        <!-- Tags -->
-        <section class="rail-block rail-tags-block" aria-label="标签">
-          <div class="rail-heading">
-            <span>标签</span>
-            <button id="btn-clear-tag" class="text-btn-xs" type="button" hidden>清除</button>
-          </div>
-          <div id="tag-list" class="tag-list"></div>
-        </section>
-
-        <!-- Footer Utilities -->
-        <footer class="sidebar-footer">
-          <div class="footer-links">
-            <button id="btn-trash-toggle" class="footer-link" type="button">回收站</button>
-            <button id="btn-export-md" class="footer-link" type="button">导出 Markdown</button>
-            <button id="btn-export-json" class="footer-link" type="button">JSON</button>
-          </div>
-          <div class="footer-meta">
-            <span id="user-email" class="footer-email"></span>
-            <button id="btn-reindex" class="footer-sync" type="button" title="同步未完成的 AI 记忆索引" hidden></button>
-          </div>
-        </footer>
-      </aside>
-
-      <!-- Main Column -->
-      <main class="main">
-        <!-- Top Navigation & Search -->
-        <div class="topbar">
-          <nav class="mode-tabs" role="tablist" aria-label="主视图">
-            <button class="mode-tab is-active" data-view="stream" role="tab" aria-selected="true" type="button">碎片流</button>
-            <button class="mode-tab" data-view="recall" role="tab" aria-selected="false" type="button">AI 回忆</button>
-            <button class="mode-tab" data-view="summary" role="tab" aria-selected="false" type="button">周期总结</button>
-          </nav>
-
-          <form id="search-form" class="search-box" role="search">
-            <svg class="search-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-              <circle cx="11" cy="11" r="7" />
-              <line x1="20" y1="20" x2="16.2" y2="16.2" />
+        <div class="actions">
+          <a id="btn-enter" class="enter-btn" href="/app">
+            <span id="btn-enter-label">登录并进入</span>
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <line x1="5" y1="12" x2="19" y2="12" />
+              <polyline points="12 5 19 12 12 19" />
             </svg>
-            <input id="search-input" type="search" placeholder="搜索原文或标签" autocomplete="off" />
-            <button id="search-clear" class="search-clear" type="button" aria-label="清空搜索" hidden>×</button>
-          </form>
+          </a>
+
+          <div class="auth-note">
+            <span class="auth-note-left">
+              <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <rect x="3" y="11" width="18" height="11" rx="2" />
+                <path d="M7 11V7a5 5 0 0 1 10 0v4" />
+              </svg>
+              <span id="auth-hint">通过 Cloudflare Access 验证身份</span>
+            </span>
+            <a id="btn-logout" class="logout-link" href="/cdn-cgi/access/logout" hidden>退出登录</a>
+          </div>
         </div>
 
-        <!-- VIEW 1: Stream -->
-        <section id="view-stream" class="view">
-          <!-- Active filter bar -->
-          <div id="filter-bar" class="filter-bar" hidden>
-            <span id="filter-label" class="filter-label"></span>
-            <button id="btn-clear-filters" class="text-btn-xs" type="button">查看全部</button>
-          </div>
+        <footer class="colophon">
+          <span>Zero Trust Protected</span>
+          <span>D1 · R2 · Vectorize · Workers AI</span>
+        </footer>
+      </section>
+    </main>
 
-          <!-- Focused Writing Sheet (Composer) -->
-          <div id="composer" class="composer">
-            <textarea
-              id="composer-input"
-              class="composer-textarea"
-              rows="3"
-              placeholder="此刻在想什么？支持 Markdown、#标签，或直接粘贴无损原图"
-            ></textarea>
+    <script>
+      (function () {
+        var THEME_KEY = "riji_theme_v1";
+        var WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 
-            <div id="composer-media" class="composer-media" hidden></div>
+        if (location.host) {
+          document.title = "日迹 — " + location.host;
+          document.getElementById("site-domain").textContent = location.host;
+        }
 
-            <div class="composer-bar">
-              <div class="composer-tools">
-                <label class="tool-date" title="记录日期（支持补写）">
-                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
-                    <rect x="3" y="4" width="18" height="17" rx="2" />
-                    <line x1="8" y1="2" x2="8" y2="6" />
-                    <line x1="16" y1="2" x2="16" y2="6" />
-                    <line x1="3" y1="10" x2="21" y2="10" />
-                  </svg>
-                  <input id="composer-date" type="date" aria-label="日记日期" />
-                </label>
+        var now = new Date();
+        var pad = function (n) { return String(n).padStart(2, "0"); };
+        document.getElementById("today-date").textContent =
+          now.getFullYear() + " · " + pad(now.getMonth() + 1) + " · " + pad(now.getDate()) + "  " + WEEKDAYS[now.getDay()];
 
-                <button id="btn-upload-image" class="tool-btn" type="button" title="上传无损原图到 R2">
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-                    <rect x="3" y="4" width="18" height="16" rx="2" />
-                    <circle cx="8.5" cy="9.5" r="1.5" />
-                    <polyline points="21 15 16 10 5 20" />
-                  </svg>
-                  <span>原图</span>
-                </button>
-                <input id="file-input" type="file" accept="image/*" multiple hidden />
+        var isAuth = document.documentElement.getAttribute("data-authenticated") === "true";
+        if (isAuth) {
+          document.getElementById("auth-pill").textContent = "已验证身份";
+          document.getElementById("btn-enter-label").textContent = "进入日记";
+          document.getElementById("auth-hint").textContent = "当前会话有效，点击直接进入";
+          document.getElementById("btn-logout").hidden = false;
+        }
 
-                <button id="btn-insert-tag" class="tool-btn" type="button" title="插入标签"># 标签</button>
-                <span id="upload-status" class="upload-status"></span>
-              </div>
+        function applyTheme(theme) {
+          if (theme === "dark" || theme === "light") {
+            document.documentElement.setAttribute("data-theme", theme);
+          } else {
+            document.documentElement.removeAttribute("data-theme");
+          }
+          var isDark =
+            theme === "dark" ||
+            (!theme && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+          document.getElementById("btn-theme").innerHTML = isDark
+            ? '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.41 1.41m11.32 11.32l1.41 1.41M2 12h2m16 0h2M4.93 19.07l1.41-1.41m11.32-11.32l1.41-1.41"/></svg>'
+            : '<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>';
+        }
 
-              <div class="composer-submit-group">
-                <span class="shortcut-hint" aria-hidden="true">⌘ Enter</span>
-                <button id="btn-submit-entry" class="primary-btn" type="button">记下来</button>
-              </div>
-            </div>
-          </div>
-
-          <!-- On This Day Quiet Strip -->
-          <section id="on-this-day" class="otd-strip" hidden>
-            <div class="otd-head">
-              <span id="otd-title" class="otd-title">那年今日</span>
-              <button id="btn-otd-dismiss" class="text-btn-xs" type="button">收起</button>
-            </div>
-            <div id="otd-list" class="otd-list"></div>
-          </section>
-
-          <!-- Day-Grouped Stream -->
-          <div id="stream-list" class="stream-list" aria-live="polite"></div>
-
-          <div id="stream-footer" class="stream-footer" hidden>
-            <button id="btn-load-more" class="secondary-btn" type="button">加载更早的记录</button>
-          </div>
-        </section>
-
-        <!-- VIEW 2: AI Recall -->
-        <section id="view-recall" class="view" hidden>
-          <div class="panel-intro">
-            <h1 class="panel-title">问问过去的自己</h1>
-            <p class="panel-desc">通过语义向量检索你的私人记录，并附带原始日期出处。每次提问仅在你的私有数据内进行。</p>
-          </div>
-
-          <form id="recall-form" class="recall-form">
-            <div class="recall-input-wrap">
-              <input
-                id="recall-input"
-                type="text"
-                placeholder="例如：去年冬天让我焦虑的事后来怎么样了？"
-                autocomplete="off"
-              />
-              <select id="recall-year" aria-label="限定年份">
-                <option value="">全部年份</option>
-              </select>
-              <button id="btn-recall-submit" class="primary-btn" type="submit">回忆</button>
-            </div>
-            <div class="recall-prompts" id="recall-prompts">
-              <button type="button" class="prompt-chip" data-q="最近一个月我最常在意的事情是什么？">最近最在意什么</button>
-              <button type="button" class="prompt-chip" data-q="我记录过哪些让我开心的小瞬间？">开心的小瞬间</button>
-              <button type="button" class="prompt-chip" data-q="之前提过哪些想读的书或想看的电影？">提过的书和电影</button>
-              <button type="button" class="prompt-chip" data-q="我最近的生活节奏和睡眠状态如何？">近期生活节奏</button>
-            </div>
-          </form>
-
-          <div id="recall-thread" class="recall-thread"></div>
-        </section>
-
-        <!-- VIEW 3: AI Summaries -->
-        <section id="view-summary" class="view" hidden>
-          <div class="panel-intro">
-            <h1 class="panel-title">周期总结</h1>
-            <p class="panel-desc">按周、按月或自选时间段梳理你的碎片脉络。系统也会在每周日晚与每月初自动归档。</p>
-          </div>
-
-          <div class="summary-controls">
-            <div class="summary-quick">
-              <button id="btn-gen-this-week" class="secondary-btn" type="button">生成本周总结</button>
-              <button id="btn-gen-this-month" class="secondary-btn" type="button">生成本月总结</button>
-            </div>
-            <form id="custom-summary-form" class="summary-custom">
-              <input id="summary-start" type="date" aria-label="开始日期" required />
-              <span class="range-sep">至</span>
-              <input id="summary-end" type="date" aria-label="结束日期" required />
-              <button id="btn-gen-custom" class="primary-btn" type="submit">生成区间总结</button>
-            </form>
-          </div>
-
-          <div id="summary-list" class="summary-list"></div>
-        </section>
-      </main>
-    </div>
-
-    <!-- Lossless Image Lightbox -->
-    <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="原图预览">
-      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭预览">×</button>
-      <img id="lightbox-img" class="lightbox-img" alt="" />
-      <div class="lightbox-meta">
-        <span id="lightbox-info"></span>
-        <a id="lightbox-download" class="lightbox-link" download>下载无损原图</a>
-      </div>
-    </div>
-
-    <!-- Toast -->
-    <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
-
-    <script type="module" src="/app.js"></script>
+        applyTheme(localStorage.getItem(THEME_KEY));
+        document.getElementById("btn-theme").addEventListener("click", function () {
+          var current = localStorage.getItem(THEME_KEY);
+          var prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          var next = current ? (current === "dark" ? "light" : "dark") : (prefersDark ? "light" : "dark");
+          localStorage.setItem(THEME_KEY, next);
+          applyTheme(next);
+        });
+      })();
+    </script>
   </body>
 </html>
