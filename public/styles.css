@@ -434,9 +434,13 @@ button {
   display: grid;
   grid-auto-flow: column;
   grid-template-rows: repeat(7, 9px);
-  gap: 3px;
+  grid-auto-columns: 9px;
+  justify-content: space-between;
+  row-gap: 3px;
+  column-gap: 2px;
   overflow-x: auto;
-  padding-bottom: 2px;
+  padding: 4px;
+  margin: -4px;
 }
 
 .heat-cell {
@@ -454,6 +458,11 @@ button {
 
 .heat-cell.is-selected {
   outline: 1.5px solid var(--ink-primary);
+  outline-offset: 1px;
+}
+
+.heat-cell:focus-visible {
+  outline: 1.5px solid var(--accent);
   outline-offset: 1px;
 }
 
