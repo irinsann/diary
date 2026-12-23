@@ -2,6 +2,7 @@
 import { escapeHtml, renderMarkdown } from "./markdown.js";
 
 const DRAFT_KEY = "riji_draft_v1";
+const DRAFT_LOC_KEY = "riji_draft_loc_v1";
 const THEME_KEY = "riji_theme_v1";
 const WEEKDAYS = ["星期日", "星期一", "星期二", "星期三", "星期四", "星期五", "星期六"];
 const MONTHS_CN = ["一月", "二月", "三月", "四月", "五月", "六月", "七月", "八月", "九月", "十月", "十一月", "十二月"];
@@ -21,6 +22,7 @@ const state = {
   filterDate: null,
   filterMonth: null,
   filterTag: null,
+  filterLocation: null,
   filterQuery: "",
   trashMode: false,
 
@@ -38,9 +40,11 @@ const state = {
   onThisDay: [],
   otdDismissed: false,
 
-  // Composer pending media
+  // Composer pending media & location
   pendingMedia: [], // [{ md5, url, mime_type, size, width, height, original_name, deduplicated }]
   uploadingCount: 0,
+  pendingLocation: { location: "", latitude: null, longitude: null },
+  locating: false,
 
   // AI Recall & Summaries
   recallHistory: [],
@@ -263,6 +267,7 @@ async function loadEntries(append = false) {
   if (state.filterDate) params.set("date", state.filterDate);
   else if (state.filterMonth) params.set("month", state.filterMonth);
   if (state.filterTag) params.set("tag", state.filterTag);
+  if (state.filterLocation) params.set("location", state.filterLocation);
   if (state.filterQuery) params.set("q", state.filterQuery);
 
   try {
@@ -426,6 +431,7 @@ function renderOnThisDay() {
     !state.filterDate &&
     !state.filterMonth &&
     !state.filterTag &&
+    !state.filterLocation &&
     !state.filterQuery &&
     state.onThisDay.length > 0;
 
@@ -450,6 +456,7 @@ function renderFilterBar() {
   if (state.filterDate) parts.push(`日期 ${state.filterDate}`);
   else if (state.filterMonth) parts.push(`月份 ${state.filterMonth}`);
   if (state.filterTag) parts.push(`#${state.filterTag}`);
+  if (state.filterLocation) parts.push(`地点 ${state.filterLocation}`);
   if (state.filterQuery) parts.push(`搜索「${state.filterQuery}」`);
 
   $("mobile-active-filter").textContent = parts[0] || "";
@@ -495,7 +502,7 @@ function renderStream() {
   if (!state.entries.length) {
     const title = state.trashMode
       ? "回收站是空的"
-      : state.filterDate || state.filterMonth || state.filterTag || state.filterQuery
+      : state.filterDate || state.filterMonth || state.filterTag || state.filterLocation || state.filterQuery
         ? "这个条件下还没有记录"
         : "空白的一页";
     const desc = state.trashMode
@@ -544,9 +551,18 @@ function renderEntryHtml(entry) {
         <div class="inline-editor">
           <textarea id="edit-textarea-${escapeHtml(entry.id)}">${escapeHtml(entry.content)}</textarea>
           <div class="inline-editor-bar">
-            <label class="tool-date">
-              <input id="edit-date-${escapeHtml(entry.id)}" type="date" value="${escapeHtml(entry.entry_date)}" />
-            </label>
+            <div class="inline-editor-meta">
+              <label class="tool-date">
+                <input id="edit-date-${escapeHtml(entry.id)}" type="date" value="${escapeHtml(entry.entry_date)}" />
+              </label>
+              <label class="inline-editor-location" title="编辑地点（留空则清除）">
+                <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                  <circle cx="12" cy="10" r="3" />
+                </svg>
+                <input id="edit-location-${escapeHtml(entry.id)}" type="text" maxlength="120" value="${escapeHtml(entry.location || "")}" placeholder="添加地点…" autocomplete="off" />
+              </label>
+            </div>
             <div class="inline-editor-actions">
               <button type="button" class="text-btn-xs" data-act="cancel-edit">取消</button>
               <button type="button" class="primary-btn" data-act="save-edit" data-id="${escapeHtml(entry.id)}">保存修改</button>
@@ -629,6 +645,17 @@ function renderEntryHtml(entry) {
       <div class="entry-top">
         <div class="entry-time-group">
           <time class="entry-time" datetime="${escapeHtml(entry.created_at)}">${escapeHtml(parseLocalTime(entry.created_at))}</time>
+          ${
+            entry.location
+              ? `<button type="button" class="entry-location" data-filter-location="${escapeHtml(entry.location)}" title="只看此地点的记录">
+                   <svg width="11.5" height="11.5" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                     <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z" />
+                     <circle cx="12" cy="10" r="3" />
+                   </svg>
+                   <span>${escapeHtml(entry.location)}</span>
+                 </button>`
+              : ""
+          }
           ${entry.pinned && !state.trashMode ? `<span class="entry-pin-badge">置顶</span>` : ""}
         </div>
         <div class="entry-actions">${actionsHtml}</div>
@@ -664,6 +691,7 @@ function renderRecall() {
                            (s) =>
                              `<button type="button" class="source-btn" data-jump-date="${escapeHtml(s.entry_date)}" data-jump-id="${escapeHtml(s.id)}">
                                <span class="source-date">${escapeHtml(s.entry_date)}</span>
+                               ${s.location ? `<span class="source-loc">${escapeHtml(s.location)}</span>` : ""}
                                <span class="source-excerpt">${escapeHtml(s.excerpt)}</span>
                              </button>`
                          )
@@ -744,6 +772,7 @@ async function jumpToDate(dateStr, highlightId = null) {
   state.filterDate = dateStr;
   state.filterMonth = null;
   state.filterTag = null;
+  state.filterLocation = null;
   state.filterQuery = "";
   $("search-input").value = "";
   $("search-clear").hidden = true;
@@ -817,6 +846,96 @@ async function uploadLosslessFiles(files) {
   }
 }
 
+function persistLocationDraft() {
+  const loc = (state.pendingLocation.location || "").trim();
+  if (loc) {
+    localStorage.setItem(DRAFT_LOC_KEY, JSON.stringify({ ...state.pendingLocation, location: loc }));
+  } else {
+    localStorage.removeItem(DRAFT_LOC_KEY);
+  }
+}
+
+function syncLocationUi() {
+  const hasLoc = Boolean((state.pendingLocation.location || "").trim());
+  const barVisible = !$("composer-location-bar").hidden;
+  $("btn-locate").classList.toggle("is-active", hasLoc || barVisible);
+  $("btn-locate-label").textContent = state.locating ? "定位中…" : "定位";
+  $("btn-locate-refresh").disabled = state.locating;
+}
+
+function clearComposerLocation() {
+  state.pendingLocation = { location: "", latitude: null, longitude: null };
+  $("composer-location-input").value = "";
+  $("composer-location-bar").hidden = true;
+  localStorage.removeItem(DRAFT_LOC_KEY);
+  syncLocationUi();
+}
+
+async function detectCurrentLocation() {
+  if (state.locating) return;
+  state.locating = true;
+  $("composer-location-bar").hidden = false;
+  syncLocationUi();
+
+  const getBrowserPosition = () =>
+    new Promise((resolve, reject) => {
+      if (!("geolocation" in navigator)) {
+        reject(new Error("UNSUPPORTED"));
+        return;
+      }
+      navigator.geolocation.getCurrentPosition(resolve, reject, {
+        enableHighAccuracy: false,
+        timeout: 8000,
+        maximumAge: 60000,
+      });
+    });
+
+  try {
+    let coords = null;
+    let usedFallback = false;
+    try {
+      const pos = await getBrowserPosition();
+      coords = {
+        lat: pos.coords.latitude,
+        lng: pos.coords.longitude,
+      };
+    } catch {
+      usedFallback = true;
+    }
+
+    const qs = coords
+      ? `?lat=${encodeURIComponent(coords.lat.toFixed(6))}&lng=${encodeURIComponent(coords.lng.toFixed(6))}`
+      : "";
+    const data = await api(`/api/geo/reverse${qs}`);
+    const loc = (data.location || "").trim();
+
+    state.pendingLocation = {
+      location: loc,
+      latitude: data.latitude ?? null,
+      longitude: data.longitude ?? null,
+    };
+    $("composer-location-input").value = loc;
+    persistLocationDraft();
+
+    if (loc) {
+      if (usedFallback || data.source === "edge") {
+        showToast("未获精确定位，已填入大致城市，可手动微调");
+      } else {
+        showToast(`已定位：${loc}`);
+      }
+    } else {
+      showToast("暂未获取到位置，可手动输入地点");
+      $("composer-location-input").focus();
+    }
+  } catch (err) {
+    showToast(`定位失败：${err.message}`);
+    $("composer-location-input").focus();
+  } finally {
+    state.locating = false;
+    syncLocationUi();
+  }
+}
+
 async function submitEntry() {
   if (state.uploadingCount > 0) {
     showToast("请等待媒体文件上传完成");
@@ -836,10 +955,19 @@ async function submitEntry() {
 
   try {
     const entryDate = $("composer-date").value || state.today;
+    const location = $("composer-location-input").value.trim() || null;
+    const payload = {
+      content,
+      entry_date: entryDate,
+      media_md5s: mediaMd5s,
+      location,
+      latitude: location ? state.pendingLocation.latitude : null,
+      longitude: location ? state.pendingLocation.longitude : null,
+    };
     await api("/api/entries", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ content, entry_date: entryDate, media_md5s: mediaMd5s }),
+      body: JSON.stringify(payload),
     });
 
     textarea.value = "";
@@ -847,6 +975,7 @@ async function submitEntry() {
     localStorage.removeItem(DRAFT_KEY);
     state.pendingMedia = [];
     renderComposerMedia();
+    clearComposerLocation();
     showToast("已记下");
 
     await Promise.all([loadMe(), loadCalendar(), loadTags(), loadEntries(false)]);
@@ -965,6 +1094,7 @@ function bindEvents() {
     state.filterDate = null;
     state.filterMonth = null;
     state.filterTag = null;
+    state.filterLocation = null;
     state.filterQuery = "";
     state.trashMode = false;
     $("search-input").value = "";
@@ -1088,6 +1218,7 @@ function bindEvents() {
     state.filterDate = null;
     state.filterMonth = null;
     state.filterTag = null;
+    state.filterLocation = null;
     switchView("stream");
     setDrawerOpen(false);
     loadEntries(false);
@@ -1165,6 +1296,70 @@ function bindEvents() {
     composerInput.focus();
     composerInput.setSelectionRange(nextPos, nextPos);
   });
+
+  // Composer location
+  try {
+    const savedLocRaw = localStorage.getItem(DRAFT_LOC_KEY);
+    if (savedLocRaw) {
+      const parsed = JSON.parse(savedLocRaw);
+      if (parsed && typeof parsed.location === "string" && parsed.location.trim()) {
+        state.pendingLocation = {
+          location: parsed.location.trim(),
+          latitude: typeof parsed.latitude === "number" ? parsed.latitude : null,
+          longitude: typeof parsed.longitude === "number" ? parsed.longitude : null,
+        };
+        $("composer-location-input").value = state.pendingLocation.location;
+        $("composer-location-bar").hidden = false;
+        syncLocationUi();
+      }
+    }
+  } catch {
+    localStorage.removeItem(DRAFT_LOC_KEY);
+  }
+
+  $("btn-locate").addEventListener("click", () => {
+    const bar = $("composer-location-bar");
+    const input = $("composer-location-input");
+    if (bar.hidden) {
+      bar.hidden = false;
+      syncLocationUi();
+      if (!input.value.trim()) {
+        detectCurrentLocation();
+      } else {
+        input.focus();
+      }
+      return;
+    }
+    if (!input.value.trim()) {
+      detectCurrentLocation();
+    } else {
+      input.focus();
+      input.select();
+    }
+  });
+
+  $("btn-locate-refresh").addEventListener("click", () => detectCurrentLocation());
+  $("btn-locate-clear").addEventListener("click", () => clearComposerLocation());
+
+  $("composer-location-input").addEventListener("input", (e) => {
+    const val = e.target.value;
+    if (val !== state.pendingLocation.location) {
+      state.pendingLocation = {
+        location: val,
+        latitude: null,
+        longitude: null,
+      };
+      persistLocationDraft();
+      syncLocationUi();
+    }
+  });
+
+  $("composer-location-input").addEventListener("keydown", (e) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+      e.preventDefault();
+      submitEntry();
+    }
+  });
   $("composer-media").addEventListener("click", (e) => {
     const rm = e.target.closest("[data-remove-media]");
     if (!rm) return;
@@ -1186,6 +1381,16 @@ function bindEvents() {
     if (inlineTag?.dataset.tag) {
       state.filterTag = inlineTag.dataset.tag;
       renderTags();
+      loadEntries(false);
+      return;
+    }
+
+    // Location chip click
+    const locBtn = e.target.closest("[data-filter-location]");
+    if (locBtn?.dataset.filterLocation) {
+      const loc = locBtn.dataset.filterLocation;
+      state.filterLocation = state.filterLocation === loc ? null : loc;
+      state.trashMode = false;
       loadEntries(false);
       return;
     }
@@ -1231,11 +1436,12 @@ function bindEvents() {
     } else if (act === "save-edit") {
       const content = $(`edit-textarea-${id}`)?.value.trim() || "";
       const entryDate = $(`edit-date-${id}`)?.value;
+      const location = $(`edit-location-${id}`)?.value.trim() || "";
       try {
         await api(`/api/entries/${encodeURIComponent(id)}`, {
           method: "PATCH",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify({ content, entry_date: entryDate }),
+          body: JSON.stringify({ content, entry_date: entryDate, location }),
         });
         state.editingId = null;
         showToast("已保存");

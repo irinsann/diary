@@ -26,6 +26,71 @@ import {
 
 const MAX_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MiB lossless image/video cap
 
+function normalizeLocation(raw) {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw.replace(/\s+/g, " ").trim().slice(0, 120);
+  return cleaned || null;
+}
+
+function normalizeCoord(val, min, max) {
+  if (val === null || val === undefined || val === "") return null;
+  const num = Number(val);
+  if (!Number.isFinite(num) || num < min || num > max) return null;
+  return Math.round(num * 1e6) / 1e6;
+}
+
+function formatNominatimPlace(data) {
+  const addr = data?.address || {};
+  const city = addr.city || addr.municipality || addr.town || addr.county || addr.state || "";
+  const district = addr.city_district || addr.district || addr.suburb || addr.borough || "";
+  const spot =
+    addr.amenity ||
+    addr.building ||
+    addr.tourism ||
+    addr.leisure ||
+    addr.shop ||
+    addr.neighbourhood ||
+    addr.quarter ||
+    addr.village ||
+    addr.road ||
+    data?.name ||
+    "";
+
+  const parts = [];
+  for (const p of [city, district, spot]) {
+    const v = String(p || "").trim();
+    if (!v || parts.includes(v)) continue;
+    parts.push(v);
+  }
+  const joined = parts.slice(0, 3).join(" · ");
+  if (joined) return normalizeLocation(joined);
+
+  if (typeof data?.display_name === "string") {
+    const compact = data.display_name
+      .split(/[,，]/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 3)
+      .join(" · ");
+    return normalizeLocation(compact);
+  }
+  return null;
+}
+
+function formatEdgeLocation(cf) {
+  if (!cf || typeof cf !== "object") return null;
+  const rawParts = [];
+  if (cf.country && cf.country !== "CN") rawParts.push(cf.country);
+  if (cf.region) rawParts.push(cf.region);
+  if (cf.city) rawParts.push(cf.city);
+  const parts = [];
+  for (const p of rawParts) {
+    const v = String(p || "").trim();
+    if (v && !parts.includes(v)) parts.push(v);
+  }
+  return normalizeLocation(parts.join(" · "));
+}
+
 async function hydrateEntries(env, rows) {
   if (!rows || rows.length === 0) return [];
   const ids = rows.map((r) => r.id);
@@ -96,12 +161,13 @@ async function syncEntryTags(env, entryId, content, nowIso) {
   return tags;
 }
 
-async function syncEntryFts(env, entryId, content) {
+async function syncEntryFts(env, entryId, content, location = null) {
+  const indexedText = location ? `${content || ""}\n${location}`.trim() : content || "";
   await env.DB.batch([
     env.DB.prepare("DELETE FROM entries_fts WHERE entry_id = ?").bind(entryId),
     env.DB.prepare("INSERT INTO entries_fts (entry_id, content) VALUES (?, ?)").bind(
       entryId,
-      content
+      indexedText
     ),
   ]);
 }
@@ -178,7 +244,7 @@ async function computeStreak(env, todayStr) {
 
 async function buildExportData(env) {
   const rows = await env.DB.prepare(
-    "SELECT id, content, entry_date, created_at, updated_at, pinned FROM entries WHERE deleted_at IS NULL ORDER BY entry_date DESC, created_at DESC"
+    "SELECT id, content, entry_date, created_at, updated_at, pinned, location, latitude, longitude FROM entries WHERE deleted_at IS NULL ORDER BY entry_date DESC, created_at DESC"
   ).all();
   return await hydrateEntries(env, rows.results || []);
 }
@@ -193,7 +259,8 @@ function renderMarkdownExport(entries, host = "") {
       lines.push(`---`, ``, `## ${currentDate}`, ``);
     }
     const timePart = e.created_at.slice(11, 16);
-    lines.push(`### ${timePart}${e.pinned ? " (置顶)" : ""}`, ``, e.content, ``);
+    const locPart = e.location ? ` · ${e.location}` : "";
+    lines.push(`### ${timePart}${locPart}${e.pinned ? " (置顶)" : ""}`, ``, e.content, ``);
     if (e.media?.length) {
       for (const m of e.media) {
         const target = m.public_url || m.r2_key;
@@ -250,11 +317,58 @@ async function handleApi(request, env, ctx) {
     });
   }
 
+  // GET /api/geo/reverse (Reverse geocode GPS coords via OSM Nominatim, with Cloudflare edge city fallback)
+  if (method === "GET" && path === "/api/geo/reverse") {
+    const lat = normalizeCoord(url.searchParams.get("lat"), -90, 90);
+    const lng = normalizeCoord(url.searchParams.get("lng"), -180, 180);
+
+    if (lat !== null && lng !== null) {
+      try {
+        const nomUrl = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&lat=${lat.toFixed(5)}&lon=${lng.toFixed(5)}&zoom=16&addressdetails=1&accept-language=zh-CN`;
+        const res = await fetch(nomUrl, {
+          headers: {
+            "User-Agent": "RijiDiary/1.0 (+https://github.com/irinsann/diary)",
+            "Accept-Language": "zh-CN,zh;q=0.9",
+          },
+          signal: AbortSignal.timeout(5000),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          const place = formatNominatimPlace(data);
+          if (place) {
+            return json({ location: place, latitude: lat, longitude: lng, source: "gps" });
+          }
+        }
+      } catch (err) {
+        console.warn(JSON.stringify({ event: "geo_reverse_failed", error: String(err) }));
+      }
+
+      const edgeFallback = formatEdgeLocation(request.cf);
+      return json({
+        location: edgeFallback || `${lat.toFixed(4)}, ${lng.toFixed(4)}`,
+        latitude: lat,
+        longitude: lng,
+        source: edgeFallback ? "edge" : "coords",
+      });
+    }
+
+    const edgePlace = formatEdgeLocation(request.cf);
+    const cfLat = normalizeCoord(request.cf?.latitude, -90, 90);
+    const cfLng = normalizeCoord(request.cf?.longitude, -180, 180);
+    return json({
+      location: edgePlace || "",
+      latitude: cfLat,
+      longitude: cfLng,
+      source: edgePlace ? "edge" : "none",
+    });
+  }
+
   // GET /api/entries
   if (method === "GET" && path === "/api/entries") {
     const date = url.searchParams.get("date");
     const month = url.searchParams.get("month");
     const tag = url.searchParams.get("tag");
+    const location = normalizeLocation(url.searchParams.get("location"));
     const q = (url.searchParams.get("q") || "").trim();
     const trash = url.searchParams.get("trash") === "1";
     const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") || 30)));
@@ -276,23 +390,28 @@ async function handleApi(request, env, ctx) {
       params.push(tag);
     }
 
+    if (location) {
+      where.push("e.location = ?");
+      params.push(location);
+    }
+
     if (q) {
       const ftsQ = sanitizeFtsQuery(q);
       if (ftsQ) {
         where.push(
-          "(e.content LIKE ? OR e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?))"
+          "(e.content LIKE ? OR e.location LIKE ? OR e.id IN (SELECT entry_id FROM entries_fts WHERE entries_fts MATCH ?))"
         );
-        params.push(`%${q}%`, ftsQ);
+        params.push(`%${q}%`, `%${q}%`, ftsQ);
       } else {
-        where.push("e.content LIKE ?");
-        params.push(`%${q}%`);
+        where.push("(e.content LIKE ? OR e.location LIKE ?)");
+        params.push(`%${q}%`, `%${q}%`);
       }
     }
 
     const whereSql = where.join(" AND ");
     const [listRes, countRes] = await Promise.all([
       env.DB.prepare(
-        `SELECT e.id, e.content, e.entry_date, e.created_at, e.updated_at, e.deleted_at, e.pinned, e.embedding_status
+        `SELECT e.id, e.content, e.entry_date, e.created_at, e.updated_at, e.deleted_at, e.pinned, e.embedding_status, e.location, e.latitude, e.longitude
          FROM entries e
          WHERE ${whereSql}
          ORDER BY ${trash ? "e.deleted_at DESC" : "e.pinned DESC, e.entry_date DESC, e.created_at DESC"}
@@ -341,18 +460,21 @@ async function handleApi(request, env, ctx) {
 
     const entryDate = isValidDateStr(body.entry_date) ? body.entry_date : todayStr;
     const pinned = body.pinned ? 1 : 0;
+    const location = normalizeLocation(body.location);
+    const latitude = location ? normalizeCoord(body.latitude, -90, 90) : null;
+    const longitude = location ? normalizeCoord(body.longitude, -180, 180) : null;
     const id = generateId();
     const now = new Date().toISOString();
 
     await env.DB.prepare(
-      `INSERT INTO entries (id, content, entry_date, created_at, updated_at, pinned, embedding_status)
-       VALUES (?, ?, ?, ?, ?, ?, 'pending')`
+      `INSERT INTO entries (id, content, entry_date, created_at, updated_at, pinned, embedding_status, location, latitude, longitude)
+       VALUES (?, ?, ?, ?, ?, ?, 'pending', ?, ?, ?)`
     )
-      .bind(id, content, entryDate, now, now, pinned)
+      .bind(id, content, entryDate, now, now, pinned, location, latitude, longitude)
       .run();
 
     await syncEntryTags(env, id, content, now);
-    await syncEntryFts(env, id, content);
+    await syncEntryFts(env, id, content, location);
 
     if (mediaMd5s.length > 0) {
       const mediaStmts = mediaMd5s.map((md5, idx) =>
@@ -364,7 +486,7 @@ async function handleApi(request, env, ctx) {
     }
 
     const createdRow = await env.DB.prepare(
-      "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+      "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status, location, latitude, longitude FROM entries WHERE id = ?"
     )
       .bind(id)
       .first();
@@ -389,7 +511,7 @@ async function handleApi(request, env, ctx) {
 
     if (method === "POST" && action === "restore") {
       const row = await env.DB.prepare(
-        "SELECT id, content, entry_date FROM entries WHERE id = ? AND deleted_at IS NOT NULL"
+        "SELECT id, content, entry_date, location FROM entries WHERE id = ? AND deleted_at IS NOT NULL"
       )
         .bind(entryId)
         .first();
@@ -400,11 +522,11 @@ async function handleApi(request, env, ctx) {
       )
         .bind(new Date().toISOString(), entryId)
         .run();
-      await syncEntryFts(env, entryId, row.content);
+      await syncEntryFts(env, entryId, row.content, row.location);
       ctx.waitUntil(upsertEntryVector(env, row));
 
       const restored = await env.DB.prepare(
-        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status, location, latitude, longitude FROM entries WHERE id = ?"
       )
         .bind(entryId)
         .first();
@@ -430,21 +552,55 @@ async function handleApi(request, env, ctx) {
       const content = typeof body.content === "string" ? body.content.trim() : existing.content;
       const entryDate = isValidDateStr(body.entry_date) ? body.entry_date : existing.entry_date;
       const pinned = typeof body.pinned === "boolean" ? (body.pinned ? 1 : 0) : existing.pinned;
+      const hasLocation = Object.prototype.hasOwnProperty.call(body, "location");
+      const location = hasLocation ? normalizeLocation(body.location) : existing.location;
+      let latitude = existing.latitude;
+      let longitude = existing.longitude;
+      if (hasLocation) {
+        if (!location) {
+          latitude = null;
+          longitude = null;
+        } else if (
+          Object.prototype.hasOwnProperty.call(body, "latitude") ||
+          Object.prototype.hasOwnProperty.call(body, "longitude")
+        ) {
+          latitude = normalizeCoord(body.latitude, -90, 90);
+          longitude = normalizeCoord(body.longitude, -180, 180);
+        } else if (location !== existing.location) {
+          latitude = null;
+          longitude = null;
+        }
+      }
       const now = new Date().toISOString();
-      const contentChanged = content !== existing.content || entryDate !== existing.entry_date;
+      const contentChanged =
+        content !== existing.content ||
+        entryDate !== existing.entry_date ||
+        location !== existing.location;
 
       await env.DB.prepare(
         `UPDATE entries
-         SET content = ?, entry_date = ?, pinned = ?, updated_at = ?,
+         SET content = ?, entry_date = ?, pinned = ?, location = ?, latitude = ?, longitude = ?, updated_at = ?,
              embedding_status = CASE WHEN ? THEN 'pending' ELSE embedding_status END
          WHERE id = ?`
       )
-        .bind(content, entryDate, pinned, now, contentChanged ? 1 : 0, entryId)
+        .bind(
+          content,
+          entryDate,
+          pinned,
+          location,
+          latitude,
+          longitude,
+          now,
+          contentChanged ? 1 : 0,
+          entryId
+        )
         .run();
 
       if (typeof body.content === "string") {
         await syncEntryTags(env, entryId, content, now);
-        await syncEntryFts(env, entryId, content);
+      }
+      if (typeof body.content === "string" || hasLocation) {
+        await syncEntryFts(env, entryId, content, location);
       }
 
       if (Array.isArray(body.media_md5s)) {
@@ -475,7 +631,7 @@ async function handleApi(request, env, ctx) {
       }
 
       const updatedRow = await env.DB.prepare(
-        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status FROM entries WHERE id = ?"
+        "SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status, location, latitude, longitude FROM entries WHERE id = ?"
       )
         .bind(entryId)
         .first();
@@ -562,7 +718,7 @@ async function handleApi(request, env, ctx) {
     const currentYear = baseDate.slice(0, 4);
 
     const rows = await env.DB.prepare(
-      `SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status
+      `SELECT id, content, entry_date, created_at, updated_at, deleted_at, pinned, embedding_status, location, latitude, longitude
        FROM entries
        WHERE deleted_at IS NULL AND substr(entry_date, 6, 5) = ? AND substr(entry_date, 1, 4) < ?
        ORDER BY entry_date DESC, created_at DESC

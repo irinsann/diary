@@ -8,10 +8,10 @@
   - 边缘层由 Cloudflare Access (Zero Trust) 拦截未登录访问。
   - Worker 层对 `Cf-Access-Jwt-Assertion` / `CF_Authorization` 做 RS256 JWKS 验签并校验 `iss`、`aud` 与 `OWNER_EMAIL`，防止绕过。
 - **极简碎片流 + 日历联动**
-  - 按日期锚点聚合时间线，支持 Markdown、CJK `#标签` 自动解析、置顶、历史上的今天、FTS5 全文搜索、回收站恢复以及 Markdown / JSON 一键导出。
+  - 按日期锚点聚合时间线，支持 Markdown、CJK `#标签` 自动解析、地点标记（一键 GPS 逆地理编码 + Cloudflare 边缘城市回退 + 手动编辑与按地点筛选）、置顶、历史上的今天、FTS5 全文搜索、回收站恢复以及 Markdown / JSON 一键导出。
   - 侧栏集成交互式月历与 20 周活跃热力图，支持浅色 / 深色模式切换。
-- **无损原图存储（Cloudflare R2 / 可选对接外部图床）**
-  - 支持粘贴、拖拽与选择图片上传，前端不压缩、不转码。
+- **无损原图与 50 MB 以下视频存储（Cloudflare R2 / 可选对接外部图床）**
+  - 支持粘贴、拖拽与选择图片或视频（≤ 50 MB）上传，前端不压缩、不转码，视频支持流式 Range 播放与灯箱原文件下载。
   - 默认模式：服务端校验二进制魔数（拒绝 SVG），按原生 Web Crypto MD5 命名存储到私密 R2 桶 `images/<md5>.<ext>`，自动去重、引用归零时安全清理孤立原图，通过私密鉴权接口 `/api/media/<md5>.<ext>` 强缓存分发。
   - 可选图床模式：配置 `PICS_BUCKET`、`PICS_CDN_BASE_URL`（及可选 `PICS_DB`、`PICS_DEFAULT_TAG`）后，上传的无损原图将按 `<md5>.<ext>` 直接写入同账号图床 R2 与 D1 并返回外链，删除日记时保留图床原图。
 - **AI 回忆与周期总结（Workers AI + Vectorize）**
@@ -24,8 +24,9 @@
 ```text
 .
 ├── migrations/
-│   ├── 0001_init.sql          # D1 表结构与 SQLite FTS5 全文索引
-│   └── 0002_media_public_url.sql # 外链图床 URL 字段迁移
+│   ├── 0001_init.sql             # D1 表结构与 SQLite FTS5 全文索引
+│   ├── 0002_media_public_url.sql # 外链图床 URL 字段迁移
+│   └── 0003_entry_location.sql   # 日记地点名称与经纬度字段迁移
 ├── public/                    # 零构建原生 ES Modules 前端（Workers Static Assets）
 │   ├── index.html             # 公开封面首页（点击登录后跳转 /app）
 │   ├── app.html               # 受保护的日记主应用界面（/app）
@@ -61,6 +62,7 @@ npx wrangler d1 create riji-diary
 # 将返回的 database_id 填入 wrangler.jsonc
 npx wrangler d1 execute riji-diary --remote --file=migrations/0001_init.sql
 npx wrangler d1 execute riji-diary --remote --file=migrations/0002_media_public_url.sql
+npx wrangler d1 execute riji-diary --remote --file=migrations/0003_entry_location.sql
 
 # 2) 创建 R2 私有存储桶
 npx wrangler r2 bucket create riji-diary-media

@@ -70,7 +70,8 @@ export async function embedText(env, text) {
 export async function upsertEntryVector(env, entry) {
   if (!env.AI || !env.VEC) return false;
   try {
-    const textToEmbed = `[${entry.entry_date}] ${entry.content || ""}`.trim();
+    const header = entry.location ? `[${entry.entry_date} · ${entry.location}]` : `[${entry.entry_date}]`;
+    const textToEmbed = `${header} ${entry.content || ""}`.trim();
     if (!textToEmbed) {
       await env.DB.prepare("UPDATE entries SET embedding_status = 'indexed' WHERE id = ?")
         .bind(entry.id)
@@ -91,6 +92,7 @@ export async function upsertEntryVector(env, entry) {
           entry_date: entry.entry_date,
           year,
           month,
+          ...(entry.location ? { location: entry.location } : {}),
         },
       },
     ]);
@@ -121,7 +123,7 @@ export async function deleteEntryVector(env, entryId) {
 export async function syncPendingEmbeddings(env, limit = 25) {
   if (!env.AI || !env.VEC) return { processed: 0, succeeded: 0 };
   const rows = await env.DB.prepare(
-    `SELECT id, content, entry_date
+    `SELECT id, content, entry_date, location
      FROM entries
      WHERE deleted_at IS NULL AND embedding_status IN ('pending', 'failed')
      ORDER BY created_at DESC
@@ -142,7 +144,7 @@ export async function findRelatedEntries(env, entryId, limit = 5) {
   if (!env.VEC || !env.AI) return [];
 
   const target = await env.DB.prepare(
-    "SELECT id, content, entry_date FROM entries WHERE id = ? AND deleted_at IS NULL"
+    "SELECT id, content, entry_date, location FROM entries WHERE id = ? AND deleted_at IS NULL"
   )
     .bind(entryId)
     .first();
@@ -159,7 +161,8 @@ export async function findRelatedEntries(env, entryId, limit = 5) {
   }
 
   if (!queryVector) {
-    queryVector = await embedText(env, `[${target.entry_date}] ${target.content}`);
+    const header = target.location ? `[${target.entry_date} · ${target.location}]` : `[${target.entry_date}]`;
+    queryVector = await embedText(env, `${header} ${target.content}`);
   }
   if (!queryVector) return [];
 
@@ -177,7 +180,7 @@ export async function findRelatedEntries(env, entryId, limit = 5) {
   const scoreMap = new Map(matched.map((m) => [m.id, m.score]));
   const placeholders = matched.map(() => "?").join(",");
   const rows = await env.DB.prepare(
-    `SELECT id, content, entry_date, created_at
+    `SELECT id, content, entry_date, created_at, location
      FROM entries
      WHERE id IN (${placeholders}) AND deleted_at IS NULL`
   )
@@ -229,8 +232,8 @@ export async function recallMemories(env, { query, year, limit = 8 }) {
     .slice(0, 4);
 
   if (keywords.length > 0) {
-    const likeConds = keywords.map(() => "content LIKE ?").join(" OR ");
-    const params = keywords.map((k) => `%${k}%`);
+    const likeConds = keywords.map(() => "(content LIKE ? OR location LIKE ?)").join(" OR ");
+    const params = keywords.flatMap((k) => [`%${k}%`, `%${k}%`]);
     let yearClause = "";
     if (year && Number.isFinite(Number(year))) {
       yearClause = " AND entry_date LIKE ?";
@@ -279,7 +282,7 @@ export async function recallMemories(env, { query, year, limit = 8 }) {
 
   const placeholders = rankedIds.map(() => "?").join(",");
   const rows = await env.DB.prepare(
-    `SELECT id, content, entry_date, created_at
+    `SELECT id, content, entry_date, created_at, location
      FROM entries
      WHERE id IN (${placeholders}) AND deleted_at IS NULL`
   )
@@ -296,6 +299,7 @@ export async function recallMemories(env, { query, year, limit = 8 }) {
         entry_date: r.entry_date,
         created_at: r.created_at,
         content: r.content,
+        location: r.location || null,
         score: Number((candidateScores.get(id) || 0).toFixed(3)),
       };
     })
@@ -310,7 +314,10 @@ export async function recallMemories(env, { query, year, limit = 8 }) {
   }
 
   const contextBlock = sources
-    .map((s, idx) => `【片段${idx + 1} | 日期 ${s.entry_date}】\n${s.content.slice(0, 700)}`)
+    .map(
+      (s, idx) =>
+        `【片段${idx + 1} | 日期 ${s.entry_date}${s.location ? ` | 地点 ${s.location}` : ""}】\n${s.content.slice(0, 700)}`
+    )
     .join("\n\n");
 
   const messages = [
@@ -336,6 +343,7 @@ export async function recallMemories(env, { query, year, limit = 8 }) {
     sources: sources.map((s) => ({
       id: s.id,
       entry_date: s.entry_date,
+      location: s.location || null,
       excerpt: s.content.length > 140 ? `${s.content.slice(0, 140)}…` : s.content,
       score: s.score,
     })),
@@ -363,7 +371,7 @@ export async function generatePeriodSummary(
   }
 
   const rows = await env.DB.prepare(
-    `SELECT id, content, entry_date, created_at
+    `SELECT id, content, entry_date, created_at, location
      FROM entries
      WHERE deleted_at IS NULL AND entry_date >= ? AND entry_date <= ?
      ORDER BY entry_date ASC, created_at ASC
@@ -394,7 +402,10 @@ export async function generatePeriodSummary(
         : `阶段回顾（${startDate} 至 ${endDate}）`;
 
   const diaryText = entries
-    .map((e) => `[${e.entry_date}] ${e.content.slice(0, 500)}`)
+    .map(
+      (e) =>
+        `[${e.entry_date}${e.location ? ` · ${e.location}` : ""}] ${e.content.slice(0, 500)}`
+    )
     .join("\n---\n")
     .slice(0, 24000);
 
