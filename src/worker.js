@@ -24,7 +24,7 @@ import {
   sanitizeFtsQuery,
 } from "./utils.js";
 
-const MAX_IMAGE_BYTES = 30 * 1024 * 1024; // 30 MiB lossless image cap
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024; // 50 MiB lossless image/video cap
 
 async function hydrateEntries(env, rows) {
   if (!rows || rows.length === 0) return [];
@@ -196,7 +196,9 @@ function renderMarkdownExport(entries, host = "") {
     lines.push(`### ${timePart}${e.pinned ? " (置顶)" : ""}`, ``, e.content, ``);
     if (e.media?.length) {
       for (const m of e.media) {
-        lines.push(`![${m.original_name || m.md5}](${m.public_url || m.r2_key})`);
+        const target = m.public_url || m.r2_key;
+        const isVideo = (m.mime_type || "").startsWith("video/");
+        lines.push(isVideo ? `[▶ ${m.original_name || m.md5}](${target})` : `![${m.original_name || m.md5}](${target})`);
       }
       lines.push(``);
     }
@@ -601,10 +603,10 @@ async function handleApi(request, env, ctx) {
       const form = await request.formData();
       const file = form.get("file");
       if (!file || typeof file === "string") {
-        return errorJson("未检测到图片文件字段 file。", 400);
+        return errorJson("未检测到媒体文件字段 file。", 400);
       }
-      if (file.size > MAX_IMAGE_BYTES) {
-        return errorJson("单张原图不能超过 30 MB。", 413, "FILE_TOO_LARGE");
+      if (file.size > MAX_MEDIA_BYTES) {
+        return errorJson("单个图片或视频不能超过 50 MB。", 413, "FILE_TOO_LARGE");
       }
       buffer = await file.arrayBuffer();
       declaredMime = file.type || "";
@@ -615,8 +617,8 @@ async function handleApi(request, env, ctx) {
       if (Number.isFinite(h) && h > 0) height = Math.round(h);
     } else {
       buffer = await request.arrayBuffer();
-      if (buffer.byteLength > MAX_IMAGE_BYTES) {
-        return errorJson("单张原图不能超过 30 MB。", 413, "FILE_TOO_LARGE");
+      if (buffer.byteLength > MAX_MEDIA_BYTES) {
+        return errorJson("单个图片或视频不能超过 50 MB。", 413, "FILE_TOO_LARGE");
       }
       declaredMime = ct;
       originalName = decodeURIComponent(request.headers.get("x-file-name") || "").slice(0, 200);
@@ -626,9 +628,12 @@ async function handleApi(request, env, ctx) {
       return errorJson("上传文件为空。", 400);
     }
 
-    const fmt = detectImageFormat(buffer, declaredMime);
+    const fmt = detectImageFormat(buffer, declaredMime, originalName);
     if (!fmt) {
-      return errorJson("不支持的图片格式（支持 PNG / JPG / WebP / GIF / AVIF / HEIC / BMP / TIFF）。", 415);
+      return errorJson(
+        "不支持的媒体格式（支持 PNG / JPG / WebP / GIF / AVIF / HEIC / BMP / TIFF 图片及 MP4 / MOV / WebM / MKV / OGV / AVI 视频）。",
+        415
+      );
     }
 
     const md5 = await md5Hex(buffer);
@@ -822,7 +827,10 @@ async function handleApi(request, env, ctx) {
       });
     }
 
-    const obj = env.MEDIA ? await env.MEDIA.get(`images/${filename}`) : null;
+    const rangeHeader = request.headers.get("range");
+    const obj = env.MEDIA
+      ? await env.MEDIA.get(`images/${filename}`, rangeHeader ? { range: request.headers } : undefined)
+      : null;
     if (!obj) {
       const row = await env.DB.prepare("SELECT public_url FROM media WHERE md5 = ?")
         .bind(md5Part)
@@ -830,16 +838,26 @@ async function handleApi(request, env, ctx) {
       if (row?.public_url) {
         return Response.redirect(row.public_url, 302);
       }
-      return errorJson("图片不存在。", 404, "NOT_FOUND");
+      return errorJson("媒体文件不存在。", 404, "NOT_FOUND");
     }
 
     const headers = new Headers();
     obj.writeHttpMetadata(headers);
     headers.set("etag", etag);
+    headers.set("accept-ranges", "bytes");
     headers.set("cache-control", "private, max-age=31536000, immutable");
     headers.set("x-content-type-options", "nosniff");
-    if (obj.size != null) headers.set("content-length", String(obj.size));
 
+    if (rangeHeader && obj.range && typeof obj.range.offset === "number") {
+      const start = obj.range.offset;
+      const length = obj.range.length ?? obj.size - start;
+      const end = start + length - 1;
+      headers.set("content-range", `bytes ${start}-${end}/${obj.size}`);
+      headers.set("content-length", String(length));
+      return new Response(obj.body, { status: 206, headers });
+    }
+
+    if (obj.size != null) headers.set("content-length", String(obj.size));
     return new Response(obj.body, { status: 200, headers });
   }
 

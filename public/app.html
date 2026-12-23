@@ -161,7 +161,7 @@
               id="composer-input"
               class="composer-textarea"
               rows="3"
-              placeholder="此刻在想什么？支持 Markdown、#标签，或直接粘贴无损原图"
+              placeholder="此刻在想什么？支持 Markdown、#标签，或直接粘贴/拖入原图与视频（≤ 50 MB）"
             ></textarea>
 
             <div id="composer-media" class="composer-media" hidden></div>
@@ -178,15 +178,15 @@
                   <input id="composer-date" type="date" aria-label="日记日期" />
                 </label>
 
-                <button id="btn-upload-image" class="tool-btn" type="button" title="上传无损原图到 R2">
+                <button id="btn-upload-image" class="tool-btn" type="button" title="上传无损原图或 50 MB 以下视频">
                   <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
                     <rect x="3" y="4" width="18" height="16" rx="2" />
                     <circle cx="8.5" cy="9.5" r="1.5" />
                     <polyline points="21 15 16 10 5 20" />
                   </svg>
-                  <span>原图</span>
+                  <span>图/视频</span>
                 </button>
-                <input id="file-input" type="file" accept="image/*" multiple hidden />
+                <input id="file-input" type="file" accept="image/*,video/*" multiple hidden />
 
                 <button id="btn-insert-tag" class="tool-btn" type="button" title="插入标签"># 标签</button>
                 <span id="upload-status" class="upload-status"></span>
@@ -272,13 +272,14 @@
       </main>
     </div>
 
-    <!-- Lossless Image Lightbox -->
-    <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="原图预览">
+    <!-- Lossless Media Lightbox -->
+    <div id="lightbox" class="lightbox" hidden role="dialog" aria-modal="true" aria-label="媒体预览">
       <button id="lightbox-close" class="lightbox-close" type="button" aria-label="关闭预览">×</button>
       <img id="lightbox-img" class="lightbox-img" alt="" />
+      <video id="lightbox-video" class="lightbox-video" controls playsinline preload="metadata" hidden></video>
       <div class="lightbox-meta">
         <span id="lightbox-info"></span>
-        <a id="lightbox-download" class="lightbox-link" target="_blank" rel="noopener noreferrer" download>下载无损原图</a>
+        <a id="lightbox-download" class="lightbox-link" target="_blank" rel="noopener noreferrer" download>下载无损原文件</a>
       </div>
     </div>
 

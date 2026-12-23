@@ -29,9 +29,15 @@ export async function md5Hex(arrayBuffer) {
   return Array.from(new Uint8Array(hashBuf), (b) => b.toString(16).padStart(2, "0")).join("");
 }
 
-export function detectImageFormat(buffer, declaredMime = "") {
+export function detectImageFormat(buffer, declaredMime = "", filename = "") {
   const bytes = new Uint8Array(buffer);
   if (bytes.length < 12) return null;
+
+  const readAscii = (off, len) => {
+    let s = "";
+    for (let i = 0; i < len && off + i < bytes.length; i++) s += String.fromCharCode(bytes[off + i]);
+    return s;
+  };
 
   // PNG: 89 50 4E 47 0D 0A 1A 0A
   if (
@@ -44,12 +50,12 @@ export function detectImageFormat(buffer, declaredMime = "") {
     bytes[6] === 0x1a &&
     bytes[7] === 0x0a
   ) {
-    return { mime: "image/png", ext: "png" };
+    return { mime: "image/png", ext: "png", kind: "image" };
   }
 
   // JPEG: FF D8 FF
   if (bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff) {
-    return { mime: "image/jpeg", ext: "jpg" };
+    return { mime: "image/jpeg", ext: "jpg", kind: "image" };
   }
 
   // GIF: GIF87a / GIF89a
@@ -61,41 +67,76 @@ export function detectImageFormat(buffer, declaredMime = "") {
     (bytes[4] === 0x37 || bytes[4] === 0x39) &&
     bytes[5] === 0x61
   ) {
-    return { mime: "image/gif", ext: "gif" };
+    return { mime: "image/gif", ext: "gif", kind: "image" };
   }
 
-  // WebP: RIFF....WEBP
+  // RIFF container: WebP (image) or AVI (video)
   if (
     bytes[0] === 0x52 &&
     bytes[1] === 0x49 &&
     bytes[2] === 0x46 &&
-    bytes[3] === 0x46 &&
-    bytes[8] === 0x57 &&
-    bytes[9] === 0x45 &&
-    bytes[10] === 0x42 &&
-    bytes[11] === 0x50
+    bytes[3] === 0x46
   ) {
-    return { mime: "image/webp", ext: "webp" };
+    const riffType = readAscii(8, 4);
+    if (riffType === "WEBP") {
+      return { mime: "image/webp", ext: "webp", kind: "image" };
+    }
+    if (riffType === "AVI ") {
+      return { mime: "video/x-msvideo", ext: "avi", kind: "video" };
+    }
   }
 
   // BMP: BM
   if (bytes[0] === 0x42 && bytes[1] === 0x4d) {
-    return { mime: "image/bmp", ext: "bmp" };
+    return { mime: "image/bmp", ext: "bmp", kind: "image" };
   }
 
-  // ISO BMFF (AVIF / HEIC / HEIF): ....ftyp<brand>
+  // ISO BMFF (AVIF / HEIC / HEIF images; MP4 / MOV / 3GP videos): ....ftyp<brand>
   if (
     bytes[4] === 0x66 &&
     bytes[5] === 0x74 &&
     bytes[6] === 0x79 &&
     bytes[7] === 0x70
   ) {
-    const brand = String.fromCharCode(bytes[8], bytes[9], bytes[10], bytes[11]);
-    if (brand === "avif" || brand === "avis") {
-      return { mime: "image/avif", ext: "avif" };
+    const brand = readAscii(8, 4);
+    const ftypLen = Math.min(((bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3]) >>> 0, 64, bytes.length);
+    const brands = readAscii(8, Math.max(4, ftypLen - 8));
+    if (brand === "avif" || brand === "avis" || brands.includes("avif") || brands.includes("avis")) {
+      return { mime: "image/avif", ext: "avif", kind: "image" };
     }
     if (["heic", "heix", "hevc", "hevx", "mif1", "msf1"].includes(brand)) {
-      return { mime: "image/heic", ext: "heic" };
+      return { mime: "image/heic", ext: "heic", kind: "image" };
+    }
+    if (brand === "qt  " || brands.includes("qt  ")) {
+      return { mime: "video/quicktime", ext: "mov", kind: "video" };
+    }
+    if (/3gp|3g2/.test(brand.toLowerCase())) {
+      return { mime: "video/3gpp", ext: "3gp", kind: "video" };
+    }
+    if (
+      ["isom", "iso2", "iso5", "iso6", "mp41", "mp42", "avc1", "hvc1", "hev1", "M4V ", "M4VP", "mp71", "dash", "msnv", "av01", "f4v "].includes(brand) ||
+      /(isom|iso2|mp41|mp42|avc1|hvc1|hev1|M4V|dash|av01)/.test(brands) ||
+      (declaredMime || "").toLowerCase().startsWith("video/")
+    ) {
+      return { mime: "video/mp4", ext: "mp4", kind: "video" };
+    }
+  }
+
+  // WebM / Matroska MKV (EBML header: 1A 45 DF A3)
+  if (bytes[0] === 0x1a && bytes[1] === 0x45 && bytes[2] === 0xdf && bytes[3] === 0xa3) {
+    const headerAscii = readAscii(0, Math.min(bytes.length, 64)).toLowerCase();
+    if (headerAscii.includes("webm")) {
+      return { mime: "video/webm", ext: "webm", kind: "video" };
+    }
+    return { mime: "video/x-matroska", ext: "mkv", kind: "video" };
+  }
+
+  // OGG Video (OggS)
+  if (bytes[0] === 0x4f && bytes[1] === 0x67 && bytes[2] === 0x67 && bytes[3] === 0x53) {
+    const headerAscii = readAscii(0, Math.min(bytes.length, 64)).toLowerCase();
+    const lowerMime = (declaredMime || "").toLowerCase();
+    if (lowerMime.startsWith("video/") || /\.ogv$/i.test(filename || "") || headerAscii.includes("theora") || headerAscii.includes("vp80")) {
+      return { mime: "video/ogg", ext: "ogv", kind: "video" };
     }
   }
 
@@ -104,19 +145,21 @@ export function detectImageFormat(buffer, declaredMime = "") {
     (bytes[0] === 0x49 && bytes[1] === 0x49 && bytes[2] === 0x2a && bytes[3] === 0x00) ||
     (bytes[0] === 0x4d && bytes[1] === 0x4d && bytes[2] === 0x00 && bytes[3] === 0x2a)
   ) {
-    return { mime: "image/tiff", ext: "tiff" };
+    return { mime: "image/tiff", ext: "tiff", kind: "image" };
   }
 
   // Fallback for valid safe raster MIME if declared explicitly (reject SVG for security)
   const lower = (declaredMime || "").toLowerCase().split(";")[0].trim();
   const safeMap = {
-    "image/jxl": { mime: "image/jxl", ext: "jxl" },
-    "image/x-icon": { mime: "image/x-icon", ext: "ico" },
+    "image/jxl": { mime: "image/jxl", ext: "jxl", kind: "image" },
+    "image/x-icon": { mime: "image/x-icon", ext: "ico", kind: "image" },
   };
   if (safeMap[lower]) return safeMap[lower];
 
   return null;
 }
+
+export const detectMediaFormat = detectImageFormat;
 
 export function extractTags(content) {
   if (!content) return [];

@@ -112,9 +112,33 @@ function autoResizeTextarea(el) {
   el.style.height = `${Math.max(76, Math.min(el.scrollHeight, 420))}px`;
 }
 
-function readImageDimensions(file) {
+const MAX_MEDIA_BYTES = 50 * 1024 * 1024;
+const VIDEO_EXT_RE = /\.(mp4|mov|webm|mkv|ogv|avi|3gp)$/i;
+
+function isVideoMedia(m) {
+  if (!m) return false;
+  if (typeof m.mime_type === "string" && m.mime_type.startsWith("video/")) return true;
+  if (typeof m.type === "string" && m.type.startsWith("video/")) return true;
+  return VIDEO_EXT_RE.test(m.url || m.r2_key || m.original_name || m.name || "");
+}
+
+function readMediaDimensions(file) {
   return new Promise((resolve) => {
     const url = URL.createObjectURL(file);
+    if (isVideoMedia(file)) {
+      const video = document.createElement("video");
+      video.preload = "metadata";
+      video.muted = true;
+      const done = (dims) => {
+        URL.revokeObjectURL(url);
+        resolve(dims);
+      };
+      video.onloadedmetadata = () =>
+        done({ width: video.videoWidth || null, height: video.videoHeight || null });
+      video.onerror = () => done({ width: null, height: null });
+      video.src = url;
+      return;
+    }
     const img = new Image();
     img.onload = () => {
       const dims = { width: img.naturalWidth || null, height: img.naturalHeight || null };
@@ -449,14 +473,18 @@ function renderComposerMedia() {
   }
   box.hidden = false;
   box.innerHTML = state.pendingMedia
-    .map(
-      (m, idx) => `
+    .map((m, idx) => {
+      const isVideo = isVideoMedia(m);
+      const preview = isVideo
+        ? `<video src="${escapeHtml(m.url)}#t=0.1" muted playsinline preload="metadata"></video><span class="thumb-video-mark">▶</span>`
+        : `<img src="${escapeHtml(m.url)}" alt="" />`;
+      return `
       <div class="thumb-wrap" title="${escapeHtml(m.original_name || m.md5)} (${formatBytes(m.size)})">
-        <img src="${escapeHtml(m.url)}" alt="" />
-        <button type="button" class="thumb-remove" data-remove-media="${idx}" aria-label="移除图片">×</button>
+        ${preview}
+        <button type="button" class="thumb-remove" data-remove-media="${idx}" aria-label="移除媒体">×</button>
         <span class="thumb-badge">${escapeHtml(m.md5.slice(0, 8))}</span>
-      </div>`
-    )
+      </div>`;
+    })
     .join("");
 }
 
@@ -531,17 +559,34 @@ function renderEntryHtml(entry) {
   const galleryHtml = entry.media?.length
     ? `<div class="entry-gallery${entry.media.length === 1 ? " is-single" : ""}">
         ${entry.media
-          .map(
-            (m) => `
+          .map((m) => {
+            const dims = m.width && m.height ? `${m.width}×${m.height}` : "";
+            const name = m.original_name || `${m.md5}`;
+            if (isVideoMedia(m)) {
+              return `
+          <div class="gallery-video-wrap">
+            <video src="${escapeHtml(m.url)}#t=0.1" controls playsinline preload="metadata"></video>
+            <button type="button" class="gallery-btn gallery-video-expand"
+              title="放大查看或下载原视频"
+              data-lightbox-type="video"
+              data-lightbox-url="${escapeHtml(m.url)}"
+              data-lightbox-md5="${escapeHtml(m.md5)}"
+              data-lightbox-size="${m.size || 0}"
+              data-lightbox-name="${escapeHtml(name)}"
+              data-lightbox-dims="${dims}">⤢</button>
+          </div>`;
+            }
+            return `
           <button type="button" class="gallery-btn"
+            data-lightbox-type="image"
             data-lightbox-url="${escapeHtml(m.url)}"
             data-lightbox-md5="${escapeHtml(m.md5)}"
             data-lightbox-size="${m.size || 0}"
-            data-lightbox-name="${escapeHtml(m.original_name || `${m.md5}`)}"
-            data-lightbox-dims="${m.width && m.height ? `${m.width}×${m.height}` : ""}">
+            data-lightbox-name="${escapeHtml(name)}"
+            data-lightbox-dims="${dims}">
             <img src="${escapeHtml(m.url)}" alt="${escapeHtml(m.original_name || "")}" loading="lazy" />
-          </button>`
-          )
+          </button>`;
+          })
           .join("")}
       </div>`
     : "";
@@ -725,17 +770,32 @@ async function jumpToDate(dateStr, highlightId = null) {
 }
 
 async function uploadLosslessFiles(files) {
-  const list = Array.from(files || []).filter((f) => f.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|avif|heic|bmp|tiff?)$/i.test(f.name));
+  const matched = Array.from(files || []).filter(
+    (f) =>
+      f.type.startsWith("image/") ||
+      f.type.startsWith("video/") ||
+      /\.(png|jpe?g|webp|gif|avif|heic|bmp|tiff?|mp4|mov|webm|mkv|ogv|avi|3gp)$/i.test(f.name)
+  );
+  if (!matched.length) return;
+
+  const list = [];
+  for (const f of matched) {
+    if (f.size > MAX_MEDIA_BYTES) {
+      showToast(`${f.name || "文件"} 超过 50 MB 限制`);
+    } else {
+      list.push(f);
+    }
+  }
   if (!list.length) return;
 
   state.uploadingCount += list.length;
-  $("upload-status").textContent = `正在无损上传 ${state.uploadingCount} 张原图…`;
+  $("upload-status").textContent = `正在无损上传 ${state.uploadingCount} 个媒体文件…`;
 
   for (const file of list) {
     try {
-      const dims = await readImageDimensions(file);
+      const dims = await readMediaDimensions(file);
       const form = new FormData();
-      form.append("file", file, file.name || "image");
+      form.append("file", file, file.name || "media");
       if (dims.width) form.append("width", String(dims.width));
       if (dims.height) form.append("height", String(dims.height));
 
@@ -746,20 +806,20 @@ async function uploadLosslessFiles(files) {
       }
       renderComposerMedia();
       if (m.deduplicated) {
-        showToast(`原图已存在（MD5 ${m.md5.slice(0, 8)}），已自动复用`);
+        showToast(`文件已存在（MD5 ${m.md5.slice(0, 8)}），已自动复用`);
       }
     } catch (err) {
       showToast(err.message);
     } finally {
       state.uploadingCount = Math.max(0, state.uploadingCount - 1);
-      $("upload-status").textContent = state.uploadingCount > 0 ? `正在无损上传 ${state.uploadingCount} 张原图…` : "";
+      $("upload-status").textContent = state.uploadingCount > 0 ? `正在无损上传 ${state.uploadingCount} 个媒体文件…` : "";
     }
   }
 }
 
 async function submitEntry() {
   if (state.uploadingCount > 0) {
-    showToast("请等待原图上传完成");
+    showToast("请等待媒体文件上传完成");
     return;
   }
   const textarea = $("composer-input");
@@ -853,8 +913,23 @@ async function requestSummary(payload) {
   }
 }
 
-function openLightbox({ url, md5, size, name, dims }) {
-  $("lightbox-img").src = url;
+function openLightbox({ type, url, md5, size, name, dims }) {
+  const imgEl = $("lightbox-img");
+  const vidEl = $("lightbox-video");
+  const isVideo = type === "video" || VIDEO_EXT_RE.test(url || "");
+  if (isVideo) {
+    imgEl.hidden = true;
+    imgEl.src = "";
+    vidEl.src = url;
+    vidEl.hidden = false;
+  } else {
+    vidEl.pause();
+    vidEl.hidden = true;
+    vidEl.removeAttribute("src");
+    vidEl.load();
+    imgEl.src = url;
+    imgEl.hidden = false;
+  }
   const details = [name, dims, formatBytes(Number(size)), `MD5 ${md5}`].filter(Boolean).join("  ");
   $("lightbox-info").textContent = details;
   const dl = $("lightbox-download");
@@ -866,6 +941,12 @@ function openLightbox({ url, md5, size, name, dims }) {
 function closeLightbox() {
   $("lightbox").hidden = true;
   $("lightbox-img").src = "";
+  const vidEl = $("lightbox-video");
+  if (vidEl) {
+    vidEl.pause();
+    vidEl.removeAttribute("src");
+    vidEl.load();
+  }
 }
 
 // --- Event Wiring ---
@@ -1048,7 +1129,7 @@ function bindEvents() {
   composerInput.addEventListener("paste", (e) => {
     const items = Array.from(e.clipboardData?.items || []);
     const files = items
-      .filter((it) => it.kind === "file" && it.type.startsWith("image/"))
+      .filter((it) => it.kind === "file" && (it.type.startsWith("image/") || it.type.startsWith("video/")))
       .map((it) => it.getAsFile())
       .filter(Boolean);
     if (files.length) {
@@ -1113,6 +1194,7 @@ function bindEvents() {
     const galBtn = e.target.closest(".gallery-btn");
     if (galBtn) {
       openLightbox({
+        type: galBtn.dataset.lightboxType || "image",
         url: galBtn.dataset.lightboxUrl,
         md5: galBtn.dataset.lightboxMd5,
         size: galBtn.dataset.lightboxSize,
