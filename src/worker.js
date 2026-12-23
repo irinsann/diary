@@ -38,7 +38,7 @@ async function hydrateEntries(env, rows) {
       .bind(...ids)
       .all(),
     env.DB.prepare(
-      `SELECT em.entry_id, em.sort_order, m.md5, m.r2_key, m.ext, m.mime_type, m.size, m.width, m.height, m.original_name
+      `SELECT em.entry_id, em.sort_order, m.md5, m.r2_key, m.ext, m.mime_type, m.size, m.width, m.height, m.original_name, m.public_url
        FROM entry_media em
        JOIN media m ON m.md5 = em.media_md5
        WHERE em.entry_id IN (${placeholders})
@@ -60,7 +60,8 @@ async function hydrateEntries(env, rows) {
     mediaByEntry.get(m.entry_id).push({
       md5: m.md5,
       r2_key: m.r2_key,
-      url: `/api/media/${m.md5}.${m.ext}`,
+      url: m.public_url || `/api/media/${m.md5}.${m.ext}`,
+      public_url: m.public_url || null,
       mime_type: m.mime_type,
       size: m.size,
       width: m.width,
@@ -114,12 +115,35 @@ async function cleanupOrphanMedia(env, candidateMd5s) {
       .bind(md5)
       .first();
     if ((ref?.cnt || 0) === 0) {
-      const m = await env.DB.prepare("SELECT r2_key FROM media WHERE md5 = ?").bind(md5).first();
-      if (m?.r2_key) {
+      const m = await env.DB.prepare("SELECT r2_key, public_url FROM media WHERE md5 = ?")
+        .bind(md5)
+        .first();
+      // Only delete from private diary R2 bucket; never delete shared assets hosted on external image host
+      if (m?.r2_key && !m.public_url && env.MEDIA) {
         await env.MEDIA.delete(m.r2_key).catch(() => {});
       }
       await env.DB.prepare("DELETE FROM media WHERE md5 = ?").bind(md5).run();
     }
+  }
+}
+
+async function attachPicsTag(db, md5, tagName) {
+  const cleaned = String(tagName || "").trim().slice(0, 32);
+  if (!cleaned) return;
+  const now = Date.now();
+  await db
+    .prepare("INSERT OR IGNORE INTO tags (name, created_at) VALUES (?, ?)")
+    .bind(cleaned, now)
+    .run();
+  const tagRow = await db
+    .prepare("SELECT id FROM tags WHERE name = ? COLLATE NOCASE")
+    .bind(cleaned)
+    .first();
+  if (tagRow) {
+    await db
+      .prepare("INSERT OR IGNORE INTO image_tags (image_md5, tag_id) VALUES (?, ?)")
+      .bind(md5, tagRow.id)
+      .run();
   }
 }
 
@@ -172,7 +196,7 @@ function renderMarkdownExport(entries, host = "") {
     lines.push(`### ${timePart}${e.pinned ? " (置顶)" : ""}`, ``, e.content, ``);
     if (e.media?.length) {
       for (const m of e.media) {
-        lines.push(`![${m.original_name || m.md5}](${m.r2_key})`);
+        lines.push(`![${m.original_name || m.md5}](${m.public_url || m.r2_key})`);
       }
       lines.push(``);
     }
@@ -608,6 +632,109 @@ async function handleApi(request, env, ctx) {
     }
 
     const md5 = await md5Hex(buffer);
+
+    // Optional external image host mode (e.g. cf-pics same-account R2 + D1 integration)
+    if (env.PICS_BUCKET && env.PICS_CDN_BASE_URL) {
+      const cdnBase = env.PICS_CDN_BASE_URL.replace(/\/+$/, "");
+      const defaultTag = (env.PICS_DEFAULT_TAG || "").trim();
+      let finalKey = `${md5}.${fmt.ext}`;
+      let finalExt = fmt.ext;
+      let finalMime = fmt.mime;
+      let finalSize = buffer.byteLength;
+      let finalWidth = width;
+      let finalHeight = height;
+      let finalName = originalName || finalKey;
+      let deduplicated = false;
+
+      if (env.PICS_DB) {
+        const existingPic = await env.PICS_DB.prepare("SELECT * FROM images WHERE md5 = ?")
+          .bind(md5)
+          .first();
+        if (existingPic) {
+          const head = await env.PICS_BUCKET.head(existingPic.r2_key);
+          if (head) {
+            finalKey = existingPic.r2_key;
+            finalExt = existingPic.ext || fmt.ext;
+            finalMime = existingPic.mime_type || fmt.mime;
+            finalSize = existingPic.size || buffer.byteLength;
+            finalWidth = existingPic.width ?? width;
+            finalHeight = existingPic.height ?? height;
+            finalName = existingPic.original_name || finalName;
+            deduplicated = true;
+            if (defaultTag) {
+              await attachPicsTag(env.PICS_DB, md5, defaultTag).catch(() => {});
+            }
+          }
+        }
+      }
+
+      if (!deduplicated) {
+        const existingHead = await env.PICS_BUCKET.head(finalKey);
+        if (!existingHead) {
+          await env.PICS_BUCKET.put(finalKey, buffer, {
+            md5,
+            httpMetadata: {
+              contentType: fmt.mime,
+              cacheControl: "public, max-age=31536000, immutable",
+            },
+            customMetadata: {
+              originalName: finalName,
+            },
+          });
+        } else {
+          deduplicated = true;
+        }
+
+        if (env.PICS_DB) {
+          const createdAtMs = Date.now();
+          await env.PICS_DB.prepare(
+            `INSERT OR IGNORE INTO images (md5, r2_key, ext, original_name, mime_type, size, width, height, note, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, '', ?)`
+          )
+            .bind(md5, finalKey, finalExt, finalName, finalMime, finalSize, finalWidth, finalHeight, createdAtMs)
+            .run();
+          if (defaultTag) {
+            await attachPicsTag(env.PICS_DB, md5, defaultTag).catch(() => {});
+          }
+        }
+      }
+
+      const publicUrl = `${cdnBase}/${finalKey}`;
+      const now = new Date().toISOString();
+      await env.DB.prepare(
+        `INSERT INTO media (md5, r2_key, ext, mime_type, size, width, height, original_name, public_url, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(md5) DO UPDATE SET
+           r2_key = excluded.r2_key,
+           ext = excluded.ext,
+           mime_type = excluded.mime_type,
+           size = excluded.size,
+           width = COALESCE(excluded.width, media.width),
+           height = COALESCE(excluded.height, media.height),
+           public_url = excluded.public_url`
+      )
+        .bind(md5, finalKey, finalExt, finalMime, finalSize, finalWidth, finalHeight, originalName, publicUrl, now)
+        .run();
+
+      return json(
+        {
+          media: {
+            md5,
+            r2_key: finalKey,
+            url: publicUrl,
+            public_url: publicUrl,
+            mime_type: finalMime,
+            size: finalSize,
+            width: finalWidth,
+            height: finalHeight,
+            original_name: originalName,
+            deduplicated,
+          },
+        },
+        deduplicated ? 200 : 201
+      );
+    }
+
     const r2Key = `images/${md5}.${fmt.ext}`;
 
     // Deduplicate lossless content by MD5
@@ -620,7 +747,8 @@ async function handleApi(request, env, ctx) {
           media: {
             md5: existing.md5,
             r2_key: existing.r2_key,
-            url: `/api/media/${existing.md5}.${existing.ext}`,
+            url: existing.public_url || `/api/media/${existing.md5}.${existing.ext}`,
+            public_url: existing.public_url || null,
             mime_type: existing.mime_type,
             size: existing.size,
             width: existing.width,
@@ -647,8 +775,8 @@ async function handleApi(request, env, ctx) {
 
     const now = new Date().toISOString();
     await env.DB.prepare(
-      `INSERT INTO media (md5, r2_key, ext, mime_type, size, width, height, original_name, created_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `INSERT INTO media (md5, r2_key, ext, mime_type, size, width, height, original_name, public_url, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL, ?)
        ON CONFLICT(md5) DO UPDATE SET
          r2_key = excluded.r2_key,
          mime_type = excluded.mime_type,
@@ -665,6 +793,7 @@ async function handleApi(request, env, ctx) {
           md5,
           r2_key: r2Key,
           url: `/api/media/${md5}.${fmt.ext}`,
+          public_url: null,
           mime_type: fmt.mime,
           size: buffer.byteLength,
           width,
@@ -681,7 +810,8 @@ async function handleApi(request, env, ctx) {
   const mediaMatch = path.match(/^\/api\/media\/([a-f0-9]{32}\.[a-z0-9]{2,5})$/);
   if (method === "GET" && mediaMatch) {
     const filename = mediaMatch[1];
-    const etag = `"${filename.split(".")[0]}"`;
+    const md5Part = filename.split(".")[0];
+    const etag = `"${md5Part}"`;
     if (request.headers.get("if-none-match") === etag) {
       return new Response(null, {
         status: 304,
@@ -692,8 +822,14 @@ async function handleApi(request, env, ctx) {
       });
     }
 
-    const obj = await env.MEDIA.get(`images/${filename}`);
+    const obj = env.MEDIA ? await env.MEDIA.get(`images/${filename}`) : null;
     if (!obj) {
+      const row = await env.DB.prepare("SELECT public_url FROM media WHERE md5 = ?")
+        .bind(md5Part)
+        .first();
+      if (row?.public_url) {
+        return Response.redirect(row.public_url, 302);
+      }
       return errorJson("图片不存在。", 404, "NOT_FOUND");
     }
 
